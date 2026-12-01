@@ -1,0 +1,4 @@
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      - 'reusable workflow call "\$/\.github/workflows/[a-z-]+\.yml"'

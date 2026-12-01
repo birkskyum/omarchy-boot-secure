@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /tools
+    schedule:
+      interval: monthly
+    allow:
+      - dependency-name: github.com/rhysd/actionlint
+        dependency-type: all
+      - dependency-name: golang.org/x/vuln
+        dependency-type: all
+    cooldown:
+      default-days: 7
+    groups:
+      go-tools:
+        patterns: ["*"]

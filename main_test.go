@@ -1,0 +1,1184 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type testCert struct {
+	der    []byte
+	pem    []byte
+	sha256 string
+}
+
+func makeTestCert(t *testing.T, cn string) testCert {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		IsCA:         true,
+		KeyUsage:     x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	sum := sha256.Sum256(der)
+	return testCert{
+		der:    der,
+		pem:    pemBytes,
+		sha256: hex.EncodeToString(sum[:]),
+	}
+}
+
+func buildESLVar(entries ...struct {
+	sigType [16]byte
+	owner   [16]byte
+	data    []byte
+}) []byte {
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0x27))
+	for _, e := range entries {
+		sigSize := uint32(16 + len(e.data))
+		listSize := uint32(28) + sigSize
+		buf.Write(e.sigType[:])
+		_ = binary.Write(&buf, binary.LittleEndian, listSize)
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&buf, binary.LittleEndian, sigSize)
+		buf.Write(e.owner[:])
+		buf.Write(e.data)
+	}
+	return buf.Bytes()
+}
+
+func buildX509ESLVar(certs ...[]byte) []byte {
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(0x27))
+	for _, cert := range certs {
+		sigSize := uint32(16 + len(cert))
+		listSize := uint32(28) + sigSize
+		buf.Write(efiCertX509GUID[:])
+		_ = binary.Write(&buf, binary.LittleEndian, listSize)
+		_ = binary.Write(&buf, binary.LittleEndian, uint32(0))
+		_ = binary.Write(&buf, binary.LittleEndian, sigSize)
+		buf.Write(make([]byte, 16))
+		buf.Write(cert)
+	}
+	return buf.Bytes()
+}
+
+func writeEFIVarByte(t *testing.T, dir, name string, val byte) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte{0x06, 0x00, 0x00, 0x00, val}
+	if err := os.WriteFile(filepath.Join(dir, name+"-"+efiGlobalGUID), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFile(t *testing.T, path string, data []byte, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type testHarness struct {
+	t               *testing.T
+	root            string
+	cfg             *Config
+	ca              testCert
+	stdout          *bytes.Buffer
+	stderr          *bytes.Buffer
+	cmdLog          []string
+	missingBin      map[string]bool
+	backend         string
+	t2Present       bool
+	dkmsOut         string
+	dkmsErr         error
+	pacmanOut       string
+	syncErrs        map[string]error
+	enrollErr       error
+	enrollLeaveSM1  bool
+	removeFileErr   error
+	sbverifyListErr error
+	sbctlConfJSON   string
+	sbctlConfErr    error
+}
+
+func newTestHarness(t *testing.T) *testHarness {
+	t.Helper()
+	root := t.TempDir()
+	ca := makeTestCert(t, "Omarchy Test Root CA")
+
+	h := &testHarness{
+		t:          t,
+		root:       root,
+		ca:         ca,
+		stdout:     &bytes.Buffer{},
+		stderr:     &bytes.Buffer{},
+		missingBin: make(map[string]bool),
+		backend:    "systemd-boot",
+		syncErrs:   make(map[string]error),
+	}
+
+	c := &Config{
+		StoreDir:         filepath.Join(root, "store"),
+		ESPDir:           filepath.Join(root, "esp"),
+		ModulesDir:       filepath.Join(root, "modules"),
+		SysDir:           filepath.Join(root, "sys"),
+		DevDir:           filepath.Join(root, "dev"),
+		EFIVarsDir:       filepath.Join(root, "sys", "firmware", "efi", "efivars"),
+		MachineIDFile:    filepath.Join(root, "etc", "machine-id"),
+		ProcCmdline:      filepath.Join(root, "proc", "cmdline"),
+		ProcKexec:        filepath.Join(root, "proc", "kexec_load_disabled"),
+		ProcTainted:      filepath.Join(root, "proc", "tainted"),
+		ProcBootID:       filepath.Join(root, "proc", "boot_id"),
+		Arch:             "x86_64",
+		CADER:            filepath.Join(root, "ca", "omarchy-secure-boot-ca.der"),
+		CAPEM:            filepath.Join(root, "ca", "omarchy-secure-boot-ca.pem"),
+		ExpectedCASHA256: ca.sha256,
+		SignedLoader:     filepath.Join(root, "usr", "systemd-bootx64.efi.signed"),
+		SBCTLKeysDir:     filepath.Join(root, "sbctl", "keys"),
+		SBCTLConf:        filepath.Join(root, "etc", "sbctl", "sbctl.conf"),
+		SBCTLFilesJSON:   filepath.Join(root, "sbctl", "files.json"),
+		InitcpioPostDir:  filepath.Join(root, "etc", "initcpio", "post"),
+		UsrSBCTLPost:     filepath.Join(root, "usr", "initcpio", "post", "sbctl"),
+		DKMSDir:          filepath.Join(root, "var", "lib", "dkms"),
+		Stdin:            strings.NewReader(""),
+		Stdout:           h.stdout,
+		Stderr:           h.stderr,
+		Euid:             func() int { return 0 },
+		KernelRelease:    func() string { return "7.3.6-6-omarchy" },
+		Now:              func() time.Time { return time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC) },
+		LookPath:         h.lookPath,
+		RunCmd:           h.runCmd,
+	}
+	h.cfg = c
+
+	// Base valid UEFI machine state (Setup Mode with dbDefault present).
+	writeFile(t, c.CADER, ca.der, 0o644)
+	writeFile(t, c.CAPEM, ca.pem, 0o644)
+	writeFile(t, c.MachineIDFile, []byte("0123456789abcdef0123456789abcdef\n"), 0o644)
+	writeFile(t, filepath.Join(c.StoreDir, "state"), []byte("backend=systemd-boot\nphase=active\nsigning=off\npreferred=linux-omarchy\n"), 0o644)
+	writeFile(t, filepath.Join(c.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\n"), 0o644)
+	if err := os.MkdirAll(filepath.Join(c.StoreDir, "current"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(c.StoreDir, "images", "live"), filepath.Join(c.StoreDir, "current", "linux-omarchy")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, c.SignedLoader, []byte("SIGNED-BY-OMARCHY-CA loader\n"), 0o644)
+	writeFile(t, filepath.Join(c.ModulesDir, "7.3.6-6-omarchy", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\n"), 0o644)
+	writeFile(t, filepath.Join(c.ModulesDir, "7.3.6-6-omarchy", "pkgbase"), []byte("linux-omarchy\n"), 0o644)
+
+	// Hardware: UEFI, TPM 2.0, IOMMU, DMI
+	writeEFIVarByte(t, c.EFIVarsDir, "SecureBoot", 0)
+	writeEFIVarByte(t, c.EFIVarsDir, "SetupMode", 1)
+	writeFile(t, filepath.Join(c.EFIVarsDir, "dbDefault-"+efiGlobalGUID), []byte{6, 0, 0, 0, 1}, 0o644)
+	writeFile(t, filepath.Join(c.EFIVarsDir, "PK-"+efiGlobalGUID), []byte{6, 0, 0, 0, 1, 2, 3}, 0o644)
+	writeFile(t, filepath.Join(c.EFIVarsDir, "KEK-"+efiGlobalGUID), []byte{6, 0, 0, 0, 4, 5, 6}, 0o644)
+	writeFile(t, filepath.Join(c.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(makeTestCert(t, "Other CA").der), 0o644)
+	writeFile(t, filepath.Join(c.EFIVarsDir, "dbx-"+efiSecDBGUID), []byte{6, 0, 0, 0, 7, 8, 9}, 0o644)
+
+	writeFile(t, filepath.Join(c.DevDir, "tpmrm0"), []byte{}, 0o600)
+	writeFile(t, filepath.Join(c.SysDir, "class", "tpm", "tpm0", "tpm_version_major"), []byte("2\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "iommu_groups", "0", "type"), []byte("DMA-FQ\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("DMA\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Dell Inc.\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "class", "dmi", "id", "board_vendor"), []byte("Dell Inc.\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "class", "dmi", "id", "product_name"), []byte("XPS 16 9640\n"), 0o644)
+
+	// Kernel runtime state for status checks
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "lockdown"), []byte("none [integrity] confidentiality\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "security", "lsm"), []byte("landlock,lockdown,yama,integrity,bpf\n"), 0o644)
+	writeFile(t, filepath.Join(c.SysDir, "kernel", "btf", "vmlinux"), []byte("btf-data"), 0o644)
+	writeFile(t, c.ProcCmdline, []byte("root=UUID=1 rw lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
+	writeFile(t, c.ProcKexec, []byte("1\n"), 0o644)
+	writeFile(t, c.ProcTainted, []byte("4096\n"), 0o644) // TAINT_OOT_MODULE allowed
+	writeFile(t, c.ProcBootID, []byte("11111111-1111-1111-1111-111111111111\n"), 0o644)
+
+	// ESP files (including Type 1 entry + initramfs)
+	writeFile(t, filepath.Join(c.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"), []byte("SIGNED-BY-OMARCHY-CA loader\n"), 0o644)
+	writeFile(t, filepath.Join(c.ESPDir, "omarchy-01234567", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\n"), 0o644)
+	writeFile(t, filepath.Join(c.ESPDir, "omarchy-01234567", "live", "initramfs.img"), []byte("initramfs\n"), 0o644)
+	writeFile(t, filepath.Join(c.ESPDir, "loader", "entries", "omarchy-01234567-live.conf"), []byte("title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 rw lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
+
+	return h
+}
+
+func (h *testHarness) lookPath(file string) (string, error) {
+	if h.missingBin[file] {
+		return "", exec.ErrNotFound
+	}
+	return "/usr/bin/" + file, nil
+}
+
+func (h *testHarness) mockSBCTLKeysDir() string {
+	keysDir, _, err := resolveSBCTLPaths(h.cfg)
+	if err != nil {
+		return h.cfg.SBCTLKeysDir
+	}
+	return keysDir
+}
+
+func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error) {
+	h.cmdLog = append(h.cmdLog, name+" "+strings.Join(args, " "))
+	switch name {
+	case "omarchy-boot-backend":
+		return []byte(h.backend + "\n"), nil, nil
+	case "omarchy-pkg-present":
+		if len(args) > 0 && args[0] == "linux-t2" && h.t2Present {
+			return nil, nil, nil
+		}
+		return nil, nil, errors.New("not installed")
+	case "dkms":
+		if h.dkmsErr != nil {
+			return nil, []byte(h.dkmsErr.Error()), h.dkmsErr
+		}
+		return []byte(h.dkmsOut), nil, nil
+	case "pacman":
+		return []byte(h.pacmanOut), nil, nil
+	case "sbverify":
+		if len(args) == 2 && args[0] == "--list" {
+			if h.sbverifyListErr != nil {
+				return nil, []byte(h.sbverifyListErr.Error()), h.sbverifyListErr
+			}
+			data, err := os.ReadFile(args[1])
+			if err != nil {
+				return nil, []byte("not found"), err
+			}
+			var out strings.Builder
+			if bytes.Contains(data, []byte("SIGNED-BY-OMARCHY-CA")) {
+				out.WriteString("signature 1\n")
+			}
+			if bytes.Contains(data, []byte("RESIGNED-BY-SBCTL")) {
+				out.WriteString("signature 2\n")
+			}
+			return []byte(out.String()), nil, nil
+		}
+		if len(args) == 3 && args[0] == "--cert" {
+			data, err := os.ReadFile(args[2])
+			if err != nil {
+				return nil, []byte("not found"), err
+			}
+			if bytes.Contains(data, []byte("SIGNED-BY-OMARCHY-CA")) {
+				return []byte("Signature verification OK\n"), nil, nil
+			}
+			return nil, []byte("Signature verification failed\n"), errors.New("verify failed")
+		}
+		return nil, nil, errors.New("bad sbverify args")
+	case "omarchy-boot-sync":
+		sub := ""
+		if len(args) > 0 {
+			sub = args[0]
+		}
+		if err := h.syncErrs[sub]; err != nil {
+			return nil, []byte(err.Error()), err
+		}
+		switch sub {
+		case "preferred":
+			return []byte("linux-omarchy\n"), nil, nil
+		case "secure-enable":
+			writeFile(h.t, filepath.Join(h.cfg.StoreDir, "state"),
+				[]byte("backend=systemd-boot\nphase=active\nsigning=off\npreferred=linux-omarchy\nsecure_boot=enabled\n"), 0o644)
+			return nil, nil, nil
+		case "secure-disable":
+			writeFile(h.t, filepath.Join(h.cfg.StoreDir, "state"),
+				[]byte("backend=systemd-boot\nphase=active\nsigning=off\npreferred=linux-omarchy\nsecure_boot=off\n"), 0o644)
+			return nil, nil, nil
+		default:
+			return nil, nil, nil
+		}
+	case "sbctl":
+		if len(args) == 0 {
+			return nil, nil, errors.New("no sbctl subcmd")
+		}
+		if slices.Contains(args, "--print-config") {
+			if h.sbctlConfErr != nil {
+				return nil, []byte(h.sbctlConfErr.Error()), h.sbctlConfErr
+			}
+			return []byte(h.sbctlConfJSON), nil, nil
+		}
+		switch args[0] {
+		case "create-keys":
+			writeFile(h.t, filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key"), []byte("pk"), 0o600)
+			writeFile(h.t, filepath.Join(h.mockSBCTLKeysDir(), "KEK", "KEK.key"), []byte("kek"), 0o600)
+			return nil, nil, nil
+		case "enroll-keys":
+			if h.enrollErr != nil {
+				return nil, []byte(h.enrollErr.Error()), h.enrollErr
+			}
+			staged, err := os.ReadFile(filepath.Join(h.mockSBCTLKeysDir(), "custom", "db", "omarchy-secure-boot-ca.der"))
+			if err != nil {
+				return nil, []byte("no staged ca"), err
+			}
+			dbPath := filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID)
+			var existing [][]byte
+			if raw, err := readEFIVar(dbPath); err == nil {
+				if certs, err := parseESLCerts(raw); err == nil {
+					existing = certs
+				}
+			}
+			existing = append(existing, staged)
+			writeFile(h.t, dbPath, buildX509ESLVar(existing...), 0o644)
+			if !h.enrollLeaveSM1 {
+				writeEFIVarByte(h.t, h.cfg.EFIVarsDir, "SetupMode", 0)
+			}
+			return nil, nil, nil
+		case "remove-file":
+			if h.removeFileErr != nil {
+				return nil, []byte(h.removeFileErr.Error()), h.removeFileErr
+			}
+			if len(args) == 2 {
+				_, filesJSON, _ := resolveSBCTLPaths(h.cfg)
+				if data, err := os.ReadFile(filesJSON); err == nil {
+					var m map[string]sbctlFileEntry
+					if json.Unmarshal(data, &m) == nil {
+						delete(m, args[1])
+						out, _ := json.Marshal(m)
+						writeFile(h.t, filesJSON, out, 0o644)
+					}
+				}
+			}
+			return nil, nil, nil
+		}
+	case "chattr":
+		return nil, nil, nil
+	}
+	return nil, nil, nil
+}
+
+func TestVersionAndUsage(t *testing.T) {
+	h := newTestHarness(t)
+	if rc := run([]string{"--version"}, h.cfg); rc != 0 {
+		t.Fatalf("--version rc=%d, want 0", rc)
+	}
+	if !strings.Contains(h.stdout.String(), "omarchy-boot-secure ") {
+		t.Fatalf("unexpected version output: %q", h.stdout.String())
+	}
+
+	for _, args := range [][]string{nil, {"bogus"}, {"enable", "--bogus"}, {"disable", "--bogus"}, {"status", "extra"}, {"--check", "extra"}} {
+		h.stderr.Reset()
+		if rc := run(args, h.cfg); rc != 2 {
+			t.Fatalf("args=%v rc=%d, want 2", args, rc)
+		}
+	}
+}
+
+func TestVerifyCA(t *testing.T) {
+	t.Run("valid", func(t *testing.T) {
+		h := newTestHarness(t)
+		der, sum, err := verifyCA(h.cfg)
+		if err != nil {
+			t.Fatalf("verifyCA failed: %v", err)
+		}
+		if sum != h.ca.sha256 || !bytes.Equal(der, h.ca.der) {
+			t.Fatalf("unexpected CA result")
+		}
+	})
+
+	t.Run("der_mismatch", func(t *testing.T) {
+		h := newTestHarness(t)
+		other := makeTestCert(t, "Wrong CA")
+		writeFile(t, h.cfg.CADER, other.der, 0o644)
+		if _, _, err := verifyCA(h.cfg); err == nil || !strings.Contains(err.Error(), "DER SHA-256 mismatch") {
+			t.Fatalf("want DER mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("pem_mismatch", func(t *testing.T) {
+		h := newTestHarness(t)
+		other := makeTestCert(t, "Wrong PEM CA")
+		writeFile(t, h.cfg.CAPEM, other.pem, 0o644)
+		if _, _, err := verifyCA(h.cfg); err == nil || !strings.Contains(err.Error(), "PEM SHA-256 mismatch") {
+			t.Fatalf("want PEM mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("pem_contains_private_key", func(t *testing.T) {
+		h := newTestHarness(t)
+		bad := append(append([]byte{}, h.ca.pem...), []byte("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")...)
+		writeFile(t, h.cfg.CAPEM, bad, 0o644)
+		if _, _, err := verifyCA(h.cfg); err == nil || !strings.Contains(err.Error(), "private key") {
+			t.Fatalf("want private key error, got %v", err)
+		}
+	})
+
+	t.Run("default_pinned_fingerprint_rejects_test_ca", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.ExpectedCASHA256 = ""
+		if _, _, err := verifyCA(h.cfg); err == nil || !strings.Contains(err.Error(), PinnedCASHA256) {
+			t.Fatalf("want pinned SHA-256 mismatch, got %v", err)
+		}
+	})
+
+	t.Run("rejects_uppercase_or_padded_sha", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.ExpectedCASHA256 = strings.ToUpper(h.ca.sha256)
+		if _, _, err := verifyCA(h.cfg); err == nil {
+			t.Fatalf("want error on uppercase SHA-256")
+		}
+		h.cfg.ExpectedCASHA256 = " " + h.ca.sha256 + " "
+		if _, _, err := verifyCA(h.cfg); err == nil {
+			t.Fatalf("want error on padded SHA-256")
+		}
+	})
+}
+
+func TestParseESLCerts(t *testing.T) {
+	c1 := makeTestCert(t, "Cert 1")
+	c2 := makeTestCert(t, "Cert 2")
+	var sha256GUID [16]byte
+	sha256GUID[0] = 0x26
+
+	raw := buildESLVar(
+		struct {
+			sigType [16]byte
+			owner   [16]byte
+			data    []byte
+		}{sigType: sha256GUID, data: make([]byte, 32)},
+		struct {
+			sigType [16]byte
+			owner   [16]byte
+			data    []byte
+		}{sigType: efiCertX509GUID, data: c1.der},
+		struct {
+			sigType [16]byte
+			owner   [16]byte
+			data    []byte
+		}{sigType: efiCertX509GUID, data: c2.der},
+	)
+
+	certs, err := parseESLCerts(raw)
+	if err != nil {
+		t.Fatalf("parseESLCerts: %v", err)
+	}
+	if len(certs) != 2 || !bytes.Equal(certs[0], c1.der) || !bytes.Equal(certs[1], c2.der) {
+		t.Fatalf("got %d certs, want 2 exact matches", len(certs))
+	}
+
+	for _, bad := range [][]byte{
+		{1, 2},
+		make([]byte, 20),
+		raw[:len(raw)-5],
+	} {
+		if _, err := parseESLCerts(bad); err == nil {
+			t.Fatalf("expected error on malformed ESL (len=%d)", len(bad))
+		}
+	}
+}
+
+func TestPreflightChecks(t *testing.T) {
+	t.Run("passing_machine", func(t *testing.T) {
+		h := newTestHarness(t)
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("--check failed: %s", h.stderr.String())
+		}
+	})
+
+	t.Run("missing_sbverify_reports_sbsigntools_not_unsigned", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.missingBin["sbverify"] = true
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when sbverify missing")
+		}
+		errOut := h.stderr.String()
+		if !strings.Contains(errOut, "sbsigntools is required (sbverify not found)") {
+			t.Fatalf("stderr missing sbsigntools message: %q", errOut)
+		}
+		if strings.Contains(errOut, "not signed") {
+			t.Fatalf("missing sbverify must not falsely report unsigned kernel/loader: %q", errOut)
+		}
+	})
+
+	t.Run("sbverify_list_error_fails_closed", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.sbverifyListErr = errors.New("sbverify crashed")
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when sbverify --list fails")
+		}
+		if !strings.Contains(h.stderr.String(), "sbverify --list") {
+			t.Fatalf("expected sbverify --list error, got %q", h.stderr.String())
+		}
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(*testHarness)
+		want   string
+	}{
+		{"wrong_arch", func(h *testHarness) { h.cfg.Arch = "aarch64" }, "x86_64 only"},
+		{"bios_mode", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "firmware", "efi")) }, "BIOS mode"},
+		{"limine_backend", func(h *testHarness) { h.backend = "limine" }, "does not boot systemd-boot"},
+		{"phase_staged", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=staged\n"), 0o644)
+		}, "phase=staged"},
+		{"restore_pending", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.StoreDir, "restore", "journal"), []byte("STATE=pending\n"), 0o644)
+		}, "snapshot restore is pending"},
+		{"apple_mac", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Apple Inc.\n"), 0o644)
+		}, "Intel and T2 Macs"},
+		{"t2_pkg", func(h *testHarness) { h.t2Present = true }, "Intel and T2 Macs"},
+		{"zbook_ultra", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("HP ZBook Ultra G3a 16\n"), 0o644)
+		}, "ZBook Ultra G3a 16"},
+		{"steam_deck_jupiter", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Valve\n"), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("Jupiter\n"), 0o644)
+		}, "Steam Deck"},
+		{"steam_deck_galileo", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "sys_vendor"), []byte("Valve\n"), 0o644)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "product_name"), []byte("Galileo\n"), 0o644)
+		}, "Steam Deck"},
+		{"no_tpm", func(h *testHarness) { _ = os.Remove(filepath.Join(h.cfg.DevDir, "tpmrm0")) }, "No TPM 2.0"},
+		{"no_iommu", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")) }, "IOMMU"},
+		{"missing_efibootmgr", func(h *testHarness) { h.missingBin["efibootmgr"] = true }, `"efibootmgr"`},
+		{"kernel_extra_sig", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+		}, "extra signature"},
+		{"loader_extra_sig", func(h *testHarness) {
+			writeFile(t, h.cfg.SignedLoader, []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+		}, "extra signature"},
+		{"dkms_status_module", func(h *testHarness) {
+			h.dkmsOut = "v4l2loopback/0.13.2, 7.3.6-6-omarchy, x86_64: installed\n"
+		}, "v4l2loopback/0.13.2"},
+		{"dkms_dir_module", func(h *testHarness) {
+			if err := os.MkdirAll(filepath.Join(h.cfg.DKMSDir, "nvidia-open", "570.124"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, "nvidia-open/570.124"},
+		{"dkms_pacman_pkg", func(h *testHarness) {
+			h.pacmanOut = "linux-omarchy\nrazer-dkms\n"
+		}, "razer-dkms"},
+		{"dkms_status_error", func(h *testHarness) {
+			h.dkmsErr = errors.New("dkms broken")
+		}, "could not inspect DKMS status"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness(t)
+			tc.mutate(h)
+			if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+				t.Fatalf("expected --check failure for %s", tc.name)
+			}
+			if !strings.Contains(h.stderr.String(), tc.want) {
+				t.Fatalf("stderr %q does not contain %q", h.stderr.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestRootRequirement(t *testing.T) {
+	for _, args := range [][]string{{"enable", "--yes"}, {"disable", "--yes"}} {
+		h := newTestHarness(t)
+		h.cfg.Euid = func() int { return 1000 }
+		if rc := run(args, h.cfg); rc != 1 {
+			t.Fatalf("args=%v non-root rc=%d, want 1", args, rc)
+		}
+		if !strings.Contains(h.stderr.String(), "must be run as root") {
+			t.Fatalf("unexpected stderr: %q", h.stderr.String())
+		}
+	}
+}
+
+func TestEnableFreshSetupModeAndBackup(t *testing.T) {
+	h := newTestHarness(t)
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("enable failed (rc=%d): %s", rc, h.stderr.String())
+	}
+
+	entries, err := os.ReadDir(filepath.Join(h.cfg.StoreDir, "efivars-backup"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 backup dir, got %v (err=%v)", entries, err)
+	}
+	bdir := filepath.Join(h.cfg.StoreDir, "efivars-backup", entries[0].Name())
+	info, _ := os.Stat(bdir)
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("backup dir perm=%o, want 700", info.Mode().Perm())
+	}
+	backed, _ := os.ReadDir(bdir)
+	if len(backed) != 4 {
+		t.Fatalf("expected 4 backed up efivars, got %d", len(backed))
+	}
+	for _, f := range backed {
+		fi, _ := f.Info()
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("backup file %s perm=%o, want 600", f.Name(), fi.Mode().Perm())
+		}
+	}
+
+	// Verify command order: secure-check -> create-keys -> enroll-keys -> secure-enable
+	// (NO secure-stage overwriting live ESP loader before enroll-keys!)
+	if slices.Contains(h.cmdLog, "omarchy-boot-sync secure-stage") {
+		t.Fatalf("must not call secure-stage before enrolling CA: %v", h.cmdLog)
+	}
+	checkIdx := slices.Index(h.cmdLog, "omarchy-boot-sync secure-check")
+	createIdx := slices.Index(h.cmdLog, "sbctl create-keys")
+	enrollIdx := slices.Index(h.cmdLog, "sbctl enroll-keys --microsoft --custom --firmware-builtin")
+	enableIdx := slices.Index(h.cmdLog, "omarchy-boot-sync secure-enable")
+	if checkIdx < 0 || createIdx < 0 || enrollIdx < 0 || enableIdx < 0 {
+		t.Fatalf("missing expected commands in log: %v", h.cmdLog)
+	}
+	if checkIdx >= enableIdx || enableIdx >= createIdx || createIdx >= enrollIdx {
+		t.Fatalf("Setup Mode must publish signed entries before enrolling PK: %v", h.cmdLog)
+	}
+
+	inDB, err := caInDB(h.cfg, h.ca.der)
+	if err != nil || !inDB {
+		t.Fatalf("expected CA enrolled in db, got inDB=%v err=%v", inDB, err)
+	}
+}
+
+func TestEnableRetriesPartialEnrollmentInSetupMode(t *testing.T) {
+	// CA is already in db from an interrupted previous run, but SetupMode is still 1.
+	h := newTestHarness(t)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 1)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("retry of partial enrollment failed: %s", h.stderr.String())
+	}
+	if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --firmware-builtin") {
+		t.Fatalf("must finish enrollment when SetupMode=1 even if CA already in db: %v", h.cmdLog)
+	}
+
+	// If enroll-keys leaves SetupMode=1, enable must fail closed.
+	h2 := newTestHarness(t)
+	h2.enrollLeaveSM1 = true
+	if rc := run([]string{"enable", "--yes"}, h2.cfg); rc == 0 {
+		t.Fatalf("expected failure when SetupMode remains 1 after enroll-keys")
+	}
+	if !strings.Contains(h2.stderr.String(), "still in Setup Mode") {
+		t.Fatalf("unexpected stderr: %q", h2.stderr.String())
+	}
+}
+
+func TestEnableASUSAndGigabyteOmitFirmwareBuiltin(t *testing.T) {
+	for _, vendor := range []string{"ASUSTeK COMPUTER INC.", "Gigabyte Technology Co., Ltd."} {
+		t.Run(vendor, func(t *testing.T) {
+			h := newTestHarness(t)
+			writeFile(t, filepath.Join(h.cfg.SysDir, "class", "dmi", "id", "board_vendor"), []byte(vendor+"\n"), 0o644)
+			if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+				t.Fatalf("enable failed: %s", h.stderr.String())
+			}
+			if !slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom") {
+				t.Fatalf("expected --firmware-builtin omitted for %s; log=%v", vendor, h.cmdLog)
+			}
+		})
+	}
+}
+
+func TestEnableUserModeAppendPreservesOwnerKeys(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key"), []byte("owner-pk"), 0o600)
+	writeFile(t, filepath.Join(h.mockSBCTLKeysDir(), "KEK", "KEK.key"), []byte("owner-kek"), 0o600)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("User Mode append failed: %s", h.stderr.String())
+	}
+	if slices.Contains(h.cmdLog, "sbctl create-keys") {
+		t.Fatalf("must not recreate owner keys: %v", h.cmdLog)
+	}
+	wantAppend := "sbctl enroll-keys --custom --append --partial db --ignore-immutable"
+	if !slices.Contains(h.cmdLog, wantAppend) {
+		t.Fatalf("expected %q in log %v", wantAppend, h.cmdLog)
+	}
+	if pk, _ := os.ReadFile(filepath.Join(h.mockSBCTLKeysDir(), "PK", "PK.key")); string(pk) != "owner-pk" {
+		t.Fatalf("owner PK key modified")
+	}
+}
+
+func TestEnableUserModeNonSbctlRefusalLeavesLoaderUntouched(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected refusal in User Mode without sbctl keys")
+	}
+	if !strings.Contains(h.stderr.String(), "Setup Mode") {
+		t.Fatalf("expected Setup Mode guidance, got %q", h.stderr.String())
+	}
+	for _, forbidden := range []string{"omarchy-boot-sync secure-stage", "omarchy-boot-sync secure-enable"} {
+		if slices.Contains(h.cmdLog, forbidden) {
+			t.Fatalf("must not invoke %q after refused enrollment: %v", forbidden, h.cmdLog)
+		}
+	}
+}
+
+func TestEnableIdempotentWhenCAAlreadyInDBAndUserMode(t *testing.T) {
+	h := newTestHarness(t)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("idempotent enable failed: %s", h.stderr.String())
+	}
+	for _, cmd := range h.cmdLog {
+		if strings.HasPrefix(cmd, "sbctl enroll-keys") || strings.HasPrefix(cmd, "sbctl create-keys") {
+			t.Fatalf("should not enroll when CA already in db in User Mode: %v", h.cmdLog)
+		}
+	}
+}
+
+func TestEnableWindowsBitLockerWarning(t *testing.T) {
+	h := newTestHarness(t)
+	writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "Microsoft", "Boot", "BOOTMGFW.EFI"), []byte("win"), 0o644)
+	h.cfg.Stdin = strings.NewReader("n\n")
+
+	if rc := run([]string{"enable"}, h.cfg); rc != 0 {
+		t.Fatalf("abort should exit 0, got %d (%s)", rc, h.stderr.String())
+	}
+	out := h.stdout.String()
+	for _, want := range []string{
+		"Windows Boot Manager detected",
+		"manage-bde -protectors -disable C: -RebootCount 0",
+		"manage-bde -protectors -enable C:",
+		"Aborted.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, out)
+		}
+	}
+	if slices.Contains(h.cmdLog, "sbctl enroll-keys --microsoft --custom --firmware-builtin") {
+		t.Fatalf("aborted enable must not enroll keys")
+	}
+}
+
+func TestSBCTLFilesJSONCleanup(t *testing.T) {
+	h := newTestHarness(t)
+	// Verify sbctl --json --config setup --print-config resolves custom keydir & files_db.
+	customDB := filepath.Join(h.root, "custom-sbctl", "files.json")
+	customKeys := filepath.Join(h.root, "custom-keys")
+	h.cfg.SBCTLFilesJSON = ""
+	h.cfg.SBCTLKeysDir = ""
+	writeFile(t, h.cfg.SBCTLConf, []byte("files_db: "+customDB+"\n"), 0o644)
+	confJSON, _ := json.Marshal(sbctlRuntimeConfig{Keydir: customKeys, FilesDB: customDB})
+	h.sbctlConfJSON = string(confJSON)
+
+	unsignedLoader := strings.TrimSuffix(h.cfg.SignedLoader, ".signed")
+	// Use mixed-case VFAT path to prove case-insensitive ESP matching.
+	espLoaderMixed := filepath.Join(h.cfg.ESPDir, "efi", "systemd", "SYSTEMD-BOOTX64.EFI")
+	espFallback := filepath.Join(h.cfg.ESPDir, "EFI", "BOOT", "BOOTX64.EFI")
+	espKernel := filepath.Join(h.cfg.ESPDir, "omarchy-01234567", "live", "vmlinuz")
+	storeKernel := filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz")
+	modKernel := filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy", "vmlinuz")
+	unrelated := filepath.Join(h.cfg.ESPDir, "EFI", "other", "unrelated.efi")
+
+	writeFile(t, espFallback, []byte("systemd-boot binary"), 0o644)
+
+	files := map[string]sbctlFileEntry{
+		unsignedLoader: {File: unsignedLoader, OutputFile: h.cfg.SignedLoader},
+		espLoaderMixed: {File: espLoaderMixed, OutputFile: espLoaderMixed},
+		espFallback:    {File: espFallback, OutputFile: espFallback},
+		espKernel:      {File: espKernel, OutputFile: espKernel},
+		storeKernel:    {File: storeKernel, OutputFile: storeKernel},
+		modKernel:      {File: modKernel, OutputFile: modKernel},
+		unrelated:      {File: unrelated, OutputFile: unrelated},
+	}
+	raw, _ := json.Marshal(files)
+	writeFile(t, customDB, raw, 0o644)
+
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("enable failed: %s", h.stderr.String())
+	}
+
+	for _, want := range []string{unsignedLoader, espLoaderMixed, espFallback, espKernel, storeKernel, modKernel} {
+		if !slices.Contains(h.cmdLog, "sbctl remove-file "+want) {
+			t.Fatalf("expected remove-file %s in log %v", want, h.cmdLog)
+		}
+	}
+	if slices.Contains(h.cmdLog, "sbctl remove-file "+unrelated) {
+		t.Fatalf("must not remove unrelated sbctl entry")
+	}
+
+	// Failure in sbctl remove-file must fail enable, never silently succeed.
+	h2 := newTestHarness(t)
+	h2.removeFileErr = errors.New("permission denied")
+	raw2, _ := json.Marshal(map[string]sbctlFileEntry{
+		filepath.Join(h2.cfg.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"): {},
+	})
+	writeFile(t, h2.cfg.SBCTLFilesJSON, raw2, 0o644)
+	if rc := run([]string{"enable", "--yes"}, h2.cfg); rc == 0 {
+		t.Fatalf("expected failure when sbctl remove-file fails")
+	}
+	if slices.Contains(h2.cmdLog, "omarchy-boot-sync secure-enable") {
+		t.Fatalf("must not activate entries when sbctl remove-file failed")
+	}
+
+	// Malformed files.json must fail cleanly.
+	writeFile(t, customDB, []byte("{bad json"), 0o644)
+	if _, err := sbctlTrackedOmarchyPaths(h.cfg); err == nil {
+		t.Fatalf("expected error on malformed files.json")
+	}
+}
+
+func TestManagedSBCTLPostGuard(t *testing.T) {
+	t.Run("install_execute_and_remove", func(t *testing.T) {
+		h := newTestHarness(t)
+		delegateLog := filepath.Join(h.root, "delegated.log")
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\necho \"$1\" >> \""+delegateLog+"\"\n"), 0o755)
+
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("enable failed: %s", h.stderr.String())
+		}
+
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+		data, err := os.ReadFile(guard)
+		if err != nil {
+			t.Fatalf("guard missing: %v", err)
+		}
+		if !strings.Contains(string(data), sbctlPostGuardMarker) {
+			t.Fatalf("guard missing marker:\n%s", string(data))
+		}
+		info, _ := os.Stat(guard)
+		if info.Mode().Perm() != 0o755 {
+			t.Fatalf("guard perm=%o, want 755", info.Mode().Perm())
+		}
+
+		// Execute the generated hook script on Linux/macOS with bash and a stub sbverify.
+		if bashPath, err := exec.LookPath("bash"); err == nil {
+			stubBin := filepath.Join(h.root, "stubbin")
+			writeFile(t, filepath.Join(stubBin, "sbverify"), []byte(`#!/usr/bin/env bash
+target="${@: -1}"
+if [[ $1 == "--list" ]]; then
+  grep -q "SIGNED-BY-OMARCHY-CA" "$target" && echo "signature 1"
+  grep -q "RESIGNED-BY-SBCTL" "$target" && echo "signature 2"
+  exit 0
+fi
+grep -q "SIGNED-BY-OMARCHY-CA" "$target"
+`), 0o755)
+			signedImg := filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz")
+			cmd := exec.CommandContext(t.Context(), bashPath, guard, signedImg, "", "")
+			cmd.Env = append(os.Environ(), "PATH="+stubBin+":"+os.Getenv("PATH"))
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("guard on signed kernel failed: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(delegateLog); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("guard must skip delegation for Omarchy-signed kernel")
+			}
+
+			otherImg := filepath.Join(h.root, "other-vmlinuz")
+			writeFile(t, otherImg, []byte("UNSIGNED-OTHER-KERNEL\n"), 0o644)
+			cmd2 := exec.CommandContext(t.Context(), bashPath, guard, otherImg, "", "")
+			cmd2.Env = append(os.Environ(), "PATH="+stubBin+":"+os.Getenv("PATH"))
+			if out, err := cmd2.CombinedOutput(); err != nil {
+				t.Fatalf("guard on other kernel failed: %v\n%s", err, out)
+			}
+			got, _ := os.ReadFile(delegateLog)
+			if strings.TrimSpace(string(got)) != otherImg {
+				t.Fatalf("expected delegation of %s, got %q", otherImg, string(got))
+			}
+		}
+
+		// Simulate reboot (new boot_id) before normal disable.
+		writeFile(t, h.cfg.ProcBootID, []byte("22222222-2222-2222-2222-222222222222\n"), 0o644)
+		// Disable removes managed guard.
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("disable failed: %s", h.stderr.String())
+		}
+		if _, err := os.Stat(guard); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected managed guard removed on disable, err=%v", err)
+		}
+	})
+
+	t.Run("refuses_custom_hook_before_nvram_mutation", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\nexit 0\n"), 0o755)
+		guard := filepath.Join(h.cfg.InitcpioPostDir, "sbctl")
+		custom := "#!/usr/bin/bash\n# user custom hook\n"
+		writeFile(t, guard, []byte(custom), 0o755)
+
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc == 0 {
+			t.Fatalf("expected refusal when custom /etc/initcpio/post/sbctl exists")
+		}
+		if !strings.Contains(h.stderr.String(), "refusing to overwrite custom") {
+			t.Fatalf("unexpected stderr: %q", h.stderr.String())
+		}
+		for _, cmd := range h.cmdLog {
+			if strings.HasPrefix(cmd, "sbctl enroll-keys") {
+				t.Fatalf("must refuse custom hook before mutating NVRAM: %v", h.cmdLog)
+			}
+		}
+		if got, _ := os.ReadFile(guard); string(got) != custom {
+			t.Fatalf("custom hook was modified")
+		}
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("disable failed: %s", h.stderr.String())
+		}
+		if got, _ := os.ReadFile(guard); string(got) != custom {
+			t.Fatalf("disable must not delete custom non-managed hook")
+		}
+	})
+}
+
+func TestDisableSafetyGuards(t *testing.T) {
+	t.Run("refuses_when_secure_boot_enforced_even_with_signing_required", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsigning=required\nsecure_boot=enabled\n"), 0o644)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+			t.Fatalf("expected disable refusal while SB enforced even with signing=required")
+		}
+		if !strings.Contains(h.stderr.String(), "still enabled in UEFI firmware") {
+			t.Fatalf("unexpected stderr: %q", h.stderr.String())
+		}
+	})
+
+	t.Run("fails_closed_when_efivar_unreadable_or_invalid", func(t *testing.T) {
+		h := newTestHarness(t)
+		_ = os.Remove(filepath.Join(h.cfg.EFIVarsDir, "SecureBoot-"+efiGlobalGUID))
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+			t.Fatalf("expected fail-closed when SecureBoot efivar unreadable")
+		}
+
+		// Invalid boolean byte value (2) or extra trailing byte must fail closed.
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 2)
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+			t.Fatalf("expected fail-closed on invalid SecureBoot value 2")
+		}
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "SecureBoot-"+efiGlobalGUID), []byte{6, 0, 0, 0, 0, 0}, 0o644)
+		if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+			t.Fatalf("expected fail-closed on 6-byte SecureBoot efivar")
+		}
+	})
+
+	t.Run("force_overrides_enforced_sb", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		if rc := run([]string{"disable", "--yes", "--force"}, h.cfg); rc != 0 {
+			t.Fatalf("disable --force failed: %s", h.stderr.String())
+		}
+		if !slices.Contains(h.cmdLog, "omarchy-boot-sync secure-disable") {
+			t.Fatalf("expected secure-disable in log: %v", h.cmdLog)
+		}
+	})
+}
+
+func TestStatusAll14Checks(t *testing.T) {
+	makePassingStatus := func(t *testing.T) *testHarness {
+		t.Helper()
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+		writeFile(t, h.cfg.UsrSBCTLPost, []byte("#!/usr/bin/bash\n"), 0o755)
+		if err := installSBCTLPostGuard(h.cfg); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+
+	t.Run("all_14_pass", func(t *testing.T) {
+		h := makePassingStatus(t)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected status 0, got %d:\n%s", rc, h.stdout.String())
+		}
+		lines := strings.Split(strings.TrimSpace(h.stdout.String()), "\n")
+		if len(lines) != 14 {
+			t.Fatalf("expected 14 status lines, got %d:\n%s", len(lines), h.stdout.String())
+		}
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "PASS  ") {
+				t.Fatalf("unexpected non-PASS line: %q", line)
+			}
+		}
+	})
+
+	t.Run("lockdown_confidentiality_passes", func(t *testing.T) {
+		h := makePassingStatus(t)
+		writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lockdown"), []byte("none integrity [confidentiality]\n"), 0o644)
+		writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=confidentiality\n"), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected confidentiality lockdown to pass:\n%s", h.stdout.String())
+		}
+	})
+
+	failCases := []struct {
+		name   string
+		mutate func(*testHarness)
+		label  string
+	}{
+		{"unsigned_module_taint", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcTainted, []byte("12288\n"), 0o644)
+		}, "unsigned modules"},
+		{"iommu_identity_group", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+		}, "IOMMU"},
+		{"esp_loader_resigned", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+		}, "ESP loader"},
+		{"esp_kernel_resigned", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.ESPDir, "omarchy-01234567", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+		}, "ESP kernel"},
+		{"missing_type1_conf", func(h *testHarness) {
+			_ = os.Remove(filepath.Join(h.cfg.ESPDir, "loader", "entries", "omarchy-01234567-live.conf"))
+		}, "ESP kernel"},
+		{"missing_type1_initramfs", func(h *testHarness) {
+			_ = os.Remove(filepath.Join(h.cfg.ESPDir, "omarchy-01234567", "live", "initramfs.img"))
+		}, "ESP kernel"},
+		{"unguarded_sbctl_hook", func(h *testHarness) {
+			_ = os.Remove(filepath.Join(h.cfg.InitcpioPostDir, "sbctl"))
+		}, "mkinitcpio sbctl hook"},
+		{"ca_not_in_db", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(makeTestCert(t, "Other").der), 0o644)
+		}, "omarchy CA in db"},
+		{"kexec_enabled", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcKexec, []byte("0\n"), 0o644)
+		}, "kexec disabled"},
+		{"bpf_missing", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lsm"), []byte("lockdown,yama\n"), 0o644)
+		}, "BPF LSM + BTF"},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makePassingStatus(t)
+			tc.mutate(h)
+			if rc := run([]string{"status"}, h.cfg); rc == 0 {
+				t.Fatalf("expected status failure for %s:\n%s", tc.name, h.stdout.String())
+			}
+			if !strings.Contains(h.stdout.String(), "FAIL  "+tc.label) {
+				t.Fatalf("expected FAIL for %q in:\n%s", tc.label, h.stdout.String())
+			}
+		})
+	}
+}
+
+func TestDetectESP(t *testing.T) {
+	dir := t.TempDir()
+	m1 := filepath.Join(dir, "mounts-efi")
+	writeFile(t, m1, []byte("/dev/nvme0n1p1 /efi vfat rw 0 0\n"), 0o644)
+	if got := detectESP(m1); got != "/efi" {
+		t.Fatalf("got %q, want /efi", got)
+	}
+	m2 := filepath.Join(dir, "mounts-boot")
+	writeFile(t, m2, []byte("/dev/nvme0n1p1 /boot vfat rw 0 0\n"), 0o644)
+	if got := detectESP(m2); got != "/boot" {
+		t.Fatalf("got %q, want /boot", got)
+	}
+}
+
+func TestDisableRefusesPendingRebootUntilNextBoot(t *testing.T) {
+	h := newTestHarness(t)
+	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("enable failed: %s", h.stderr.String())
+	}
+	// Right after Setup Mode enable, SecureBoot still reads 0 in Linux until reboot.
+	// Disable without --force must refuse on the same boot_id.
+	if rc := run([]string{"disable", "--yes"}, h.cfg); rc == 0 {
+		t.Fatalf("expected disable refusal before reboot")
+	}
+	if !strings.Contains(h.stderr.String(), "enrolled during this boot") {
+		t.Fatalf("unexpected stderr: %q", h.stderr.String())
+	}
+
+	// After a reboot (new boot_id) with SecureBoot=0, normal disable succeeds.
+	h.stderr.Reset()
+	writeFile(t, h.cfg.ProcBootID, []byte("22222222-2222-2222-2222-222222222222\n"), 0o644)
+	if rc := run([]string{"disable", "--yes"}, h.cfg); rc != 0 {
+		t.Fatalf("disable after reboot with SB off should succeed: %s", h.stderr.String())
+	}
+	if _, err := os.Stat(filepath.Join(h.cfg.StoreDir, ".secure-boot-pending-reboot")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pending-reboot marker cleaned up, err=%v", err)
+	}
+}
+
+func TestSBCTLConfigJSONErrorFailsClosed(t *testing.T) {
+	h := newTestHarness(t)
+	h.cfg.SBCTLFilesJSON = ""
+	h.cfg.SBCTLKeysDir = ""
+	writeFile(t, h.cfg.SBCTLConf, []byte("keydir: /etc/bad\n"), 0o644)
+	h.sbctlConfJSON = "{invalid json"
+	if _, _, err := resolveSBCTLPaths(h.cfg); err == nil {
+		t.Fatalf("expected error on invalid sbctl config JSON")
+	}
+	h.sbctlConfErr = errors.New("sbctl config broken")
+	if _, _, err := resolveSBCTLPaths(h.cfg); err == nil {
+		t.Fatalf("expected error when sbctl --print-config fails")
+	}
+}
+
+func TestStatusValidatesType1ConfSemantics(t *testing.T) {
+	cases := []struct {
+		name string
+		conf string
+	}{
+		{
+			"initrd_parent_traversal",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /../etc/machine-id\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"missing_earlier_initrd",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /missing-ucode.img\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"missing_initrd",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"last_linux_overrides_to_wrong_kernel",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\nlinux /other/unsigned\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"missing_secure_boot_options",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 rw\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHarness(t)
+			writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+			writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+			writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+			writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+			writeFile(t, filepath.Join(h.cfg.ESPDir, "loader", "entries", "omarchy-01234567-live.conf"), []byte(tc.conf), 0o644)
+			if rc := run([]string{"status"}, h.cfg); rc == 0 {
+				t.Fatalf("expected status FAIL for %s", tc.name)
+			}
+			if !strings.Contains(h.stdout.String(), "FAIL  ESP kernel") {
+				t.Fatalf("expected FAIL ESP kernel in:\n%s", h.stdout.String())
+			}
+		})
+	}
+}

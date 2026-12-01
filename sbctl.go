@@ -1,0 +1,483 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+const (
+	defaultUsrSBCTLPost        = "/usr/lib/initcpio/post/sbctl"
+	defaultSBCTLFilesJSON      = "/var/lib/sbctl/files.json"
+	defaultSBCTLKeysDir        = "/var/lib/sbctl/keys"
+	sbctlPostGuardMarker       = "# omarchy-boot-secure managed sbctl post hook"
+	sbctlPostGuardLegacyMarker = "# managed by omarchy-boot-secure"
+)
+
+type sbctlFileEntry struct {
+	File       string `json:"file"`
+	OutputFile string `json:"output_file"`
+}
+
+func backupEFIVars(c *Config) error {
+	backupRoot := filepath.Join(c.StoreDir, "efivars-backup")
+	if err := os.MkdirAll(backupRoot, 0o700); err != nil {
+		return fmt.Errorf("create efivars backup root: %w", err)
+	}
+	if err := os.Chmod(backupRoot, 0o700); err != nil { //nolint:gosec // directory requires 0700 (owner rwx)
+		return fmt.Errorf("chmod efivars backup root: %w", err)
+	}
+
+	entries, err := os.ReadDir(c.EFIVarsDir)
+	if err != nil {
+		return fmt.Errorf("read efivars directory %s: %w", c.EFIVarsDir, err)
+	}
+
+	var vars []string
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "PK-") || strings.HasPrefix(name, "KEK-") ||
+			strings.HasPrefix(name, "db-") || strings.HasPrefix(name, "dbx-") {
+			vars = append(vars, filepath.Join(c.EFIVarsDir, name))
+		}
+	}
+	sort.Strings(vars)
+
+	stamp := c.Now().UTC().Format("20060102T150405Z")
+	dir, err := os.MkdirTemp(backupRoot, stamp+".*")
+	if err != nil {
+		return fmt.Errorf("create efivars backup directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directory requires 0700 (owner rwx)
+		return fmt.Errorf("chmod efivars backup directory: %w", err)
+	}
+
+	copied := 0
+	for _, src := range vars {
+		data, err := readEFIVar(src)
+		if err != nil {
+			return fmt.Errorf("back up EFI variable %s: %w", src, err)
+		}
+		dst := filepath.Join(dir, filepath.Base(src))
+		f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // writes inside freshly created 0700 backup directory
+		if err != nil {
+			return fmt.Errorf("create backup file %s: %w", dst, err)
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("write backup file %s: %w", dst, err)
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("sync backup file %s: %w", dst, err)
+		}
+		if err := f.Close(); err != nil {
+			return fmt.Errorf("close backup file %s: %w", dst, err)
+		}
+		copied++
+	}
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync efivars backup directory %s: %w", dir, err)
+	}
+	if err := syncDir(backupRoot); err != nil {
+		return fmt.Errorf("sync efivars backup root %s: %w", backupRoot, err)
+	}
+	c.outf("Backed up %d EFI Secure Boot variable(s) to %s\n", copied, dir)
+	return nil
+}
+
+func isASUSOrGigabyte(c *Config) bool {
+	for _, field := range []string{"board_vendor", "sys_vendor"} {
+		if dmiContains(c, field, "asus") || dmiContains(c, field, "gigabyte") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDefaultEFIVars(c *Config) bool {
+	entries, err := os.ReadDir(c.EFIVarsDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, "dbDefault-") || strings.HasPrefix(name, "KEKDefault-") {
+			return true
+		}
+	}
+	return false
+}
+
+func enrollCA(c *Config, caDER []byte) error {
+	keysDir, _, err := resolveSBCTLPaths(c)
+	if err != nil {
+		return err
+	}
+	customDBDir := filepath.Join(keysDir, "custom", "db")
+	if err := os.MkdirAll(customDBDir, 0o755); err != nil { //nolint:gosec // matches sbctl custom db directory mode
+		return fmt.Errorf("create sbctl custom db dir: %w", err)
+	}
+	customCAPath := filepath.Join(customDBDir, "omarchy-secure-boot-ca.der")
+	if err := atomicWriteFile(customCAPath, caDER, 0o644); err != nil {
+		return fmt.Errorf("stage Omarchy CA for sbctl: %w", err)
+	}
+
+	setupMode, err := efivarBool(c, "SetupMode")
+	if err != nil {
+		return fmt.Errorf("read UEFI SetupMode state: %w", err)
+	}
+
+	enrolled, err := caInDB(c, caDER)
+	if err != nil {
+		return fmt.Errorf("inspect firmware db: %w", err)
+	}
+	// Only skip enrollment when BOTH CA is in db AND firmware has left Setup Mode
+	// (protects against a partial prior run where db wrote before KEK/PK failed).
+	if enrolled && setupMode == 0 {
+		c.outln("Omarchy Secure Boot Root CA is already enrolled in firmware db.")
+		return nil
+	}
+
+	pkKey := filepath.Join(keysDir, "PK", "PK.key")
+	kekKey := filepath.Join(keysDir, "KEK", "KEK.key")
+	_, pkErr := os.Stat(pkKey)
+	_, kekErr := os.Stat(kekKey)
+
+	switch {
+	case setupMode == 1:
+		if pkErr != nil {
+			if _, errOut, err := c.RunCmd("sbctl", "create-keys"); err != nil {
+				return fmt.Errorf("sbctl create-keys failed: %s", formatCmdErr(errOut, err))
+			}
+		} else {
+			c.outf("Keeping existing sbctl keys in %s.\n", keysDir)
+		}
+
+		args := []string{"enroll-keys", "--microsoft", "--custom"}
+		if !isASUSOrGigabyte(c) && hasDefaultEFIVars(c) {
+			args = append(args, "--firmware-builtin")
+		}
+		if _, errOut, err := c.RunCmd("sbctl", args...); err != nil {
+			return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", formatCmdErr(errOut, err))
+		}
+
+	case pkErr == nil && kekErr == nil:
+		c.outln("Existing sbctl keys found in User Mode; appending Omarchy Root CA to db without replacing PK/KEK.")
+		dbVar := filepath.Join(c.EFIVarsDir, "db-"+efiSecDBGUID)
+		if _, err := os.Stat(dbVar); err == nil {
+			if _, err := c.LookPath("chattr"); err == nil {
+				_, _, _ = c.RunCmd("chattr", "-i", dbVar)
+			}
+		}
+		if _, errOut, err := c.RunCmd("sbctl", "enroll-keys", "--custom", "--append", "--partial", "db", "--ignore-immutable"); err != nil {
+			return fmt.Errorf("sbctl enroll-keys --append failed (%s). Existing keys were not modified", formatCmdErr(errOut, err))
+		}
+
+	default:
+		return errors.New("firmware is not in Secure Boot Setup Mode. Enter UEFI firmware settings, clear Secure Boot keys (Setup Mode), and re-run omarchy-boot-secure enable")
+	}
+
+	enrolled, err = caInDB(c, caDER)
+	if err != nil {
+		return fmt.Errorf("read back firmware db after enrollment: %w", err)
+	}
+	if !enrolled {
+		return errors.New("sbctl enroll-keys exited 0, but the Omarchy Root CA was not found in firmware db on readback")
+	}
+	postSetupMode, err := efivarBool(c, "SetupMode")
+	if err != nil {
+		return fmt.Errorf("read back UEFI SetupMode after enrollment: %w", err)
+	}
+	if postSetupMode != 0 {
+		return errors.New("firmware is still in Setup Mode after sbctl enroll-keys; PK enrollment did not complete")
+	}
+	return nil
+}
+
+type sbctlRuntimeConfig struct {
+	Keydir  string `json:"keydir"`
+	FilesDB string `json:"files_db"`
+}
+
+func resolveSBCTLPaths(c *Config) (keysDir, filesJSON string, err error) {
+	keysDir = c.SBCTLKeysDir
+	filesJSON = c.SBCTLFilesJSON
+	if keysDir != "" && filesJSON != "" {
+		return keysDir, filesJSON, nil
+	}
+	if c.SBCTLConf != "" {
+		if _, statErr := os.Stat(c.SBCTLConf); statErr == nil {
+			out, errOut, runErr := c.RunCmd("sbctl", "--disable-landlock", "--json", "--config", c.SBCTLConf, "setup", "--print-config")
+			if runErr != nil {
+				return "", "", fmt.Errorf("read sbctl config %s: %s", c.SBCTLConf, formatCmdErr(errOut, runErr))
+			}
+			var sc sbctlRuntimeConfig
+			if err := json.Unmarshal(out, &sc); err != nil {
+				return "", "", fmt.Errorf("parse sbctl config JSON: %w", err)
+			}
+			if keysDir == "" && sc.Keydir != "" {
+				keysDir = sc.Keydir
+			}
+			if filesJSON == "" && sc.FilesDB != "" {
+				filesJSON = sc.FilesDB
+			}
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return "", "", fmt.Errorf("inspect sbctl config %s: %w", c.SBCTLConf, statErr)
+		}
+	}
+	if keysDir == "" {
+		keysDir = defaultSBCTLKeysDir
+	}
+	if filesJSON == "" {
+		filesJSON = defaultSBCTLFilesJSON
+	}
+	return keysDir, filesJSON, nil
+}
+
+func fallbackLoaderIsOurs(path string) bool {
+	data, err := readSystemFile(path)
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(data, []byte("systemd-boot")) ||
+		bytes.Contains(data, []byte("Limine")) ||
+		bytes.Contains(data, []byte("limine"))
+}
+
+func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
+	_, filesJSON, err := resolveSBCTLPaths(c)
+	if err != nil {
+		return nil, err
+	}
+	data, err := readSystemFile(filesJSON)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", filesJSON, err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+
+	var files map[string]sbctlFileEntry
+	if err := json.Unmarshal(data, &files); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", filesJSON, err)
+	}
+
+	ns, nsErr := readNamespace(c)
+	espClean := filepath.Clean(c.espDir())
+	storeClean := filepath.Clean(c.StoreDir)
+	modClean := filepath.Clean(c.ModulesDir)
+	signedLoader := filepath.Clean(c.SignedLoader)
+	unsignedLoader := strings.TrimSuffix(signedLoader, ".signed")
+	espLoaderLower := strings.ToLower(filepath.Join(espClean, "EFI", "systemd", "systemd-bootx64.efi"))
+	fallbackLoader := filepath.Join(espClean, "EFI", "BOOT", "BOOTX64.EFI")
+	fallbackLoaderLower := strings.ToLower(fallbackLoader)
+	fallbackOurs := fallbackLoaderIsOurs(fallbackLoader)
+	nsPrefixLower := ""
+	if nsErr == nil && ns != "" {
+		nsPrefixLower = strings.ToLower(filepath.Join(espClean, "omarchy-"+ns) + string(filepath.Separator))
+	}
+	imagesDir := filepath.Join(storeClean, "images")
+
+	matchesOmarchy := func(rawPath string) bool {
+		if rawPath == "" {
+			return false
+		}
+		p := filepath.Clean(rawPath)
+		pLower := strings.ToLower(p)
+		if nsPrefixLower != "" && strings.HasPrefix(pLower, nsPrefixLower) {
+			return true
+		}
+		if pLower == espLoaderLower || p == signedLoader || p == unsignedLoader {
+			return true
+		}
+		if fallbackOurs && pLower == fallbackLoaderLower {
+			return true
+		}
+		if filepath.Base(p) == "vmlinuz" {
+			parent := filepath.Dir(p)
+			if filepath.Dir(parent) == imagesDir {
+				return true
+			}
+			if filepath.Dir(parent) == modClean {
+				pkgbase := readTrimmed(filepath.Join(parent, "pkgbase"))
+				if strings.HasPrefix(pkgbase, "linux-omarchy") {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	var matched []string
+	for key, entry := range files {
+		if key == "" {
+			continue
+		}
+		if matchesOmarchy(key) || matchesOmarchy(entry.File) || matchesOmarchy(entry.OutputFile) {
+			matched = append(matched, key)
+		}
+	}
+	sort.Strings(matched)
+	return matched, nil
+}
+
+func untrackSBCTLPaths(c *Config) error {
+	paths, err := sbctlTrackedOmarchyPaths(c)
+	if err != nil {
+		return err
+	}
+	for _, key := range paths {
+		if _, errOut, err := c.RunCmd("sbctl", "remove-file", key); err != nil {
+			return fmt.Errorf("sbctl remove-file %s failed: %s", key, formatCmdErr(errOut, err))
+		}
+		c.outf("Untracked %s from sbctl so Omarchy signatures stay intact.\n", key)
+	}
+	if len(paths) > 0 {
+		remaining, err := sbctlTrackedOmarchyPaths(c)
+		if err != nil {
+			return err
+		}
+		if len(remaining) > 0 {
+			return fmt.Errorf("sbctl still tracks Omarchy Secure Boot binaries after removal: %s", strings.Join(remaining, ", "))
+		}
+		c.outln("Restoring clean Omarchy signatures on the ESP.")
+	}
+	return nil
+}
+
+func isManagedGuardContent(data []byte) bool {
+	for line := range strings.SplitSeq(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == sbctlPostGuardMarker || line == sbctlPostGuardLegacyMarker {
+			return true
+		}
+	}
+	return false
+}
+
+func shellQuote(s string) (string, error) {
+	if strings.ContainsAny(s, "\x00\n\r") {
+		return "", fmt.Errorf("path %q contains control characters", s)
+	}
+	return "\x27" + strings.ReplaceAll(s, "\x27", "\x27\\\x27\x27") + "\x27", nil
+}
+
+func checkSBCTLPostGuardWritable(c *Config) error {
+	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
+	}
+
+	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
+	info, err := os.Lstat(guard)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", guard, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to overwrite non-regular %s (not managed by omarchy-boot-secure)", guard)
+	}
+	data, err := readSystemFile(guard)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", guard, err)
+	}
+	if !isManagedGuardContent(data) {
+		return fmt.Errorf("refusing to overwrite custom %s (missing %q marker)", guard, sbctlPostGuardMarker)
+	}
+	return nil
+}
+
+func installSBCTLPostGuard(c *Config) error {
+	if _, err := os.Stat(c.UsrSBCTLPost); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", c.UsrSBCTLPost, err)
+	}
+	if err := checkSBCTLPostGuardWritable(c); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(c.InitcpioPostDir, 0o755); err != nil { //nolint:gosec // /etc/initcpio/post requires 0755
+		return fmt.Errorf("create %s: %w", c.InitcpioPostDir, err)
+	}
+
+	qCAPEM, err := shellQuote(c.CAPEM)
+	if err != nil {
+		return err
+	}
+	qUsrPost, err := shellQuote(c.UsrSBCTLPost)
+	if err != nil {
+		return err
+	}
+
+	script := fmt.Sprintf(`#!/usr/bin/bash
+%s
+KERNEL_FILE="$1"
+UKI_FILE="$3"
+IMAGE_FILE="$KERNEL_FILE"
+if [[ -n ${KERNELDESTINATION:-} && -f ${KERNELDESTINATION:-} ]]; then
+  IMAGE_FILE="$KERNELDESTINATION"
+fi
+if [[ -n $UKI_FILE ]]; then
+  IMAGE_FILE="$UKI_FILE"
+fi
+if [[ -n $IMAGE_FILE && -s $IMAGE_FILE && -r %s ]] && sbverify --cert %s "$IMAGE_FILE" >/dev/null 2>&1 && ! sbverify --list "$IMAGE_FILE" 2>/dev/null | grep -qx 'signature 2'; then
+  exit 0
+fi
+if [[ -x %s ]]; then
+  exec %s "$@"
+fi
+`, sbctlPostGuardMarker, qCAPEM, qCAPEM, qUsrPost, qUsrPost)
+
+	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
+	if err := atomicWriteFile(guard, []byte(script), 0o755); err != nil {
+		return fmt.Errorf("write %s: %w", guard, err)
+	}
+	return syncDir(c.InitcpioPostDir)
+}
+
+func removeSBCTLPostGuard(c *Config) error {
+	guard := filepath.Join(c.InitcpioPostDir, "sbctl")
+	info, err := os.Lstat(guard)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", guard, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	data, err := readSystemFile(guard)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", guard, err)
+	}
+	if !isManagedGuardContent(data) {
+		return nil
+	}
+	if err := os.Remove(guard); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", guard, err)
+	}
+	return nil
+}
+
+func formatCmdErr(errOut []byte, err error) string {
+	s := strings.TrimSpace(string(errOut))
+	if s != "" {
+		return s
+	}
+	return err.Error()
+}
