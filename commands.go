@@ -237,7 +237,7 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 	wantInitrd := "/omarchy-" + ns + "/" + liveID + "/initramfs.img"
 	var lastLinux string
 	var initrds []string
-	var optTokens []string
+	var optLines []string
 	for line := range strings.SplitSeq(string(data), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -252,10 +252,13 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 		switch key {
 		case "linux":
 			lastLinux = val
+		case "efi", "uki", "uki-url":
+			// systemd-boot rejects entries mixing linux with efi/uki/uki-url (LOADER_BAD).
+			return false
 		case "initrd":
 			initrds = append(initrds, val)
 		case "options":
-			optTokens = append(optTokens, strings.Fields(val)...)
+			optLines = append(optLines, val)
 		}
 	}
 	if lastLinux != wantLinux || len(initrds) == 0 {
@@ -280,21 +283,88 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 	if !hasWantInitrd {
 		return false
 	}
-	hasLockdown := slices.Contains(optTokens, "lockdown=integrity") || slices.Contains(optTokens, "lockdown=confidentiality")
-	hasIOMMU := slices.Contains(optTokens, "iommu.passthrough=0")
-	hasKexec := slices.Contains(optTokens, "sysctl.kernel.kexec_load_disabled=1")
+	kopts := splitKernelCmdline(strings.Join(optLines, " "))
+	hasLockdown := slices.Contains(kopts, "lockdown=integrity") || slices.Contains(kopts, "lockdown=confidentiality")
+	hasIOMMU := iommuPassthroughOff(kopts)
+	hasKexec := kexecCmdlineDisabled(kopts)
 	return hasLockdown && hasIOMMU && hasKexec
 }
 
-// iommuPassthroughOff reports whether /proc/cmdline leaves IOMMU passthrough off.
+// kexecCmdlineDisabled matches Linux fs/proc/proc_sysctl.c sysctl. or sysctl/ cmdline syntax.
+func kexecCmdlineDisabled(tokens []string) bool {
+	return slices.Contains(tokens, "sysctl.kernel.kexec_load_disabled=1") ||
+		slices.Contains(tokens, "sysctl/kernel/kexec_load_disabled=1")
+}
+
+// splitKernelCmdline tokenizes a Linux kernel command line like lib/cmdline.c
+// next_arg(), respecting double quotes and stopping at an unquoted "--".
+func splitKernelCmdline(s string) []string {
+	var tokens []string
+	i := 0
+	for i < len(s) {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+			i++
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		inQuote := false
+		for i < len(s) {
+			c := s[i]
+			if c == '"' {
+				inQuote = !inQuote
+			} else if !inQuote && (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+				break
+			}
+			i++
+		}
+		tok := s[start:i]
+		if len(tok) >= 2 && tok[0] == '"' && tok[len(tok)-1] == '"' {
+			tok = tok[1 : len(tok)-1]
+		} else if k, v, ok := strings.Cut(tok, "="); ok && len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			tok = k + "=" + v[1:len(v)-1]
+		}
+		if tok == "--" {
+			break
+		}
+		tokens = append(tokens, tok)
+	}
+	return tokens
+}
+
+// parseKernelBool matches Linux lib/kstrtox.c kstrtobool().
+func parseKernelBool(s string) (val, ok bool) {
+	if len(s) == 0 {
+		return false, false
+	}
+	switch s[0] {
+	case 'e', 'E', 'y', 'Y', 't', 'T', '1':
+		return true, true
+	case 'd', 'D', 'n', 'N', 'f', 'F', '0':
+		return false, true
+	case 'o', 'O':
+		if len(s) >= 2 {
+			switch s[1] {
+			case 'n', 'N':
+				return true, true
+			case 'f', 'F':
+				return false, true
+			}
+		}
+	}
+	return false, false
+}
+
+// iommuPassthroughOff reports whether kernel cmdline tokens leave IOMMU passthrough off.
 func iommuPassthroughOff(tokens []string) bool {
 	off := false
 	for _, tok := range tokens {
 		switch {
-		case tok == "iommu.passthrough=0":
-			off = true
 		case strings.HasPrefix(tok, "iommu.passthrough="):
-			off = false
+			if pt, ok := parseKernelBool(strings.TrimPrefix(tok, "iommu.passthrough=")); ok {
+				off = !pt
+			}
 		case strings.HasPrefix(tok, "iommu="):
 			for part := range strings.SplitSeq(strings.TrimPrefix(tok, "iommu="), ",") {
 				switch part {
@@ -359,10 +429,15 @@ func cmdStatus(c *Config) error {
 		tpmVer = "none"
 	}
 	_, tpmDevErr := os.Stat(filepath.Join(c.DevDir, "tpmrm0"))
-	check(tpmDevErr == nil && tpmVer == "2", "TPM 2.0", "version="+tpmVer)
+	tpmSHA256 := hasTPMSHA256Bank(c)
+	tpmDetail := "version=" + tpmVer
+	if tpmDevErr == nil && tpmVer == "2" && !tpmSHA256 {
+		tpmDetail += "; SHA-256 PCR bank inactive"
+	}
+	check(tpmDevErr == nil && tpmVer == "2" && tpmSHA256, "TPM 2.0", tpmDetail)
 
 	// 5. IOMMU
-	cmdlineTokens := strings.Fields(readTrimmed(c.ProcCmdline))
+	cmdlineTokens := splitKernelCmdline(readTrimmed(c.ProcCmdline))
 	iommuCnt, dmaCnt, identityCnt, otherCnt := 0, 0, 0, 0
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
@@ -398,7 +473,7 @@ func cmdStatus(c *Config) error {
 	switch {
 	case strings.Contains(lockdownVal, "[confidentiality]"):
 		lockdownMode = "confidentiality"
-		lockdownOK = slices.Contains(cmdlineTokens, "lockdown=confidentiality")
+		lockdownOK = slices.Contains(cmdlineTokens, "lockdown=confidentiality") || slices.Contains(cmdlineTokens, "lockdown=integrity")
 	case strings.Contains(lockdownVal, "[integrity]"):
 		lockdownMode = "integrity"
 		lockdownOK = slices.Contains(cmdlineTokens, "lockdown=integrity")
@@ -410,7 +485,12 @@ func cmdStatus(c *Config) error {
 	if kexecVal == "" {
 		kexecVal = "0"
 	}
-	check(kexecVal == "1", "kexec disabled", "sysctl="+kexecVal)
+	kexecCmdline := kexecCmdlineDisabled(cmdlineTokens)
+	kexecDetail := "sysctl=" + kexecVal
+	if !kexecCmdline {
+		kexecDetail += "; sysctl.kernel.kexec_load_disabled=1 missing on cmdline"
+	}
+	check(kexecVal == "1" && kexecCmdline, "kexec disabled", kexecDetail)
 
 	// 8. BPF LSM + BTF
 	lsmVal := readTrimmed(filepath.Join(c.SysDir, "kernel", "security", "lsm"))
