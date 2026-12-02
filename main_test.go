@@ -828,6 +828,42 @@ func TestEnableIdempotentWhenCAAlreadyInDBAndUserMode(t *testing.T) {
 			t.Fatalf("should not enroll when CA already in db in User Mode: %v", h.cmdLog)
 		}
 	}
+
+	// Interactive enable on an already-enabled machine prints a one-liner without prompting.
+	h2 := newTestHarness(t)
+	writeFile(t, filepath.Join(h2.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+	writeEFIVarByte(t, h2.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h2.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h2.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h2.ca.der), 0o644)
+	if rc := run([]string{"enable"}, h2.cfg); rc != 0 {
+		t.Fatalf("interactive enable when already enabled failed (rc=%d): %s", rc, h2.stderr.String())
+	}
+	if got := strings.TrimSpace(h2.stdout.String()); got != "Omarchy Secure Boot is already enabled. Run 'sudo omarchy-boot-secure status' to check posture." {
+		t.Fatalf("unexpected already-enabled output: %q", got)
+	}
+	if len(h2.cmdLog) != 0 {
+		t.Fatalf("already-enabled short-circuit should not run commands: %v", h2.cmdLog)
+	}
+
+	// Explicit --yes on an already-enabled machine still runs the full check/enable refresh path.
+	h3 := newTestHarness(t)
+	writeFile(t, filepath.Join(h3.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+	writeEFIVarByte(t, h3.cfg.EFIVarsDir, "SecureBoot", 1)
+	writeEFIVarByte(t, h3.cfg.EFIVarsDir, "SetupMode", 0)
+	writeFile(t, filepath.Join(h3.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h3.ca.der), 0o644)
+	if rc := run([]string{"enable", "--yes"}, h3.cfg); rc != 0 {
+		t.Fatalf("enable --yes when already enabled failed (rc=%d): %s", rc, h3.stderr.String())
+	}
+	for _, want := range []string{"omarchy-boot-sync secure-check", "omarchy-boot-sync secure-enable"} {
+		if !slices.Contains(h3.cmdLog, want) {
+			t.Fatalf("enable --yes should run %q on already-enabled machine: %v", want, h3.cmdLog)
+		}
+	}
+	for _, cmd := range h3.cmdLog {
+		if strings.HasPrefix(cmd, "sbctl enroll-keys") || strings.HasPrefix(cmd, "sbctl create-keys") {
+			t.Fatalf("enable --yes should not re-enroll when CA already in db: %v", h3.cmdLog)
+		}
+	}
 }
 
 func TestEnableWindowsBitLockerWarning(t *testing.T) {
