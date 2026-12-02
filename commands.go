@@ -21,6 +21,18 @@ func cmdEnable(c *Config, yes bool) error {
 	if err := requireRoot(c, "enable"); err != nil {
 		return err
 	}
+	if !yes && stateGet(c, "secure_boot") == "enabled" {
+		if sb, sbErr := efivarBool(c, "SecureBoot"); sbErr == nil && sb == 1 {
+			if sm, smErr := efivarBool(c, "SetupMode"); smErr == nil && sm == 0 {
+				if caDER, _, caErr := verifyCA(c); caErr == nil {
+					if enrolled, err := caInDB(c, caDER); err == nil && enrolled {
+						c.outln("Omarchy Secure Boot is already enabled. Run 'sudo omarchy-boot-secure status' to check posture.")
+						return nil
+					}
+				}
+			}
+		}
+	}
 	caDER, err := checkPreflight(c)
 	if err != nil {
 		return err
