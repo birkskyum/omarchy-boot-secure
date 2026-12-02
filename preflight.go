@@ -157,7 +157,7 @@ func detectDKMS(c *Config) ([]string, error) {
 				continue
 			}
 			for _, sub := range subEntries {
-				if sub.IsDir() && !strings.HasPrefix(sub.Name(), "kernel-") {
+				if sub.IsDir() && !strings.HasPrefix(sub.Name(), "kernel-") && sub.Name() != "original_module" {
 					seen[e.Name()+"/"+sub.Name()] = struct{}{}
 				}
 			}
@@ -262,12 +262,18 @@ func checkPreflight(c *Config) ([]byte, error) {
 	}
 
 	hasSBVerify := true
+	var missingPkgs []string
 	for _, tool := range []string{"sbctl", "sbverify", "efibootmgr", "omarchy-boot-sync"} {
 		if _, err := c.LookPath(tool); err != nil {
-			if tool == "sbverify" {
+			switch tool {
+			case "sbverify":
 				hasSBVerify = false
+				missingPkgs = append(missingPkgs, "sbsigntools")
 				problems = append(problems, "sbsigntools is required (sbverify not found).")
-			} else {
+			case "sbctl", "efibootmgr":
+				missingPkgs = append(missingPkgs, tool)
+				problems = append(problems, fmt.Sprintf("Required tool %q is not installed.", tool))
+			default:
 				problems = append(problems, fmt.Sprintf("Required tool %q is not installed.", tool))
 			}
 		}
@@ -294,6 +300,7 @@ func checkPreflight(c *Config) ([]byte, error) {
 	}
 
 	if info, err := os.Stat(c.SignedLoader); err != nil || info.Size() == 0 {
+		missingPkgs = append(missingPkgs, "systemd-boot-omarchy-signed")
 		problems = append(problems, fmt.Sprintf("Signed systemd-boot loader is missing (%s).", c.SignedLoader))
 	} else if caErr == nil && hasSBVerify {
 		extra, ok, sigErr := checkEFISignature(c, c.SignedLoader)
@@ -301,7 +308,7 @@ func checkPreflight(c *Config) ([]byte, error) {
 		case sigErr != nil:
 			problems = append(problems, fmt.Sprintf("Could not inspect signed systemd-boot loader signature (%s): %v.", c.SignedLoader, sigErr))
 		case extra:
-			problems = append(problems, fmt.Sprintf("Signed systemd-boot loader has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl and reinstall omarchy-boot-systemd.", c.SignedLoader))
+			problems = append(problems, fmt.Sprintf("Signed systemd-boot loader has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl and reinstall systemd-boot-omarchy-signed.", c.SignedLoader))
 		case !ok:
 			problems = append(problems, fmt.Sprintf("Signed systemd-boot loader is not signed by the Omarchy Secure Boot Root CA (%s).", c.SignedLoader))
 		}
@@ -321,6 +328,9 @@ func checkPreflight(c *Config) ([]byte, error) {
 		c.errln("Omarchy Secure Boot cannot be enabled on this machine:")
 		for _, p := range problems {
 			c.errf("  - %s\n", p)
+		}
+		if len(missingPkgs) > 0 {
+			c.errf("Install or reinstall missing packages with: sudo pacman -S %s\n", strings.Join(missingPkgs, " "))
 		}
 		return nil, &exitError{code: 1}
 	}
