@@ -4,18 +4,9 @@ Opt-in Secure Boot setup, teardown, and posture verification for Omarchy on x86_
 
 ## Usage
 
-```sh
-omarchy-boot-secure --check
-sudo omarchy-boot-secure enable [--yes]
-sudo omarchy-boot-secure disable [--yes] [--force]
-sudo omarchy-boot-secure status
-omarchy-boot-secure --version
-```
+Do not download or execute a standalone copy of this binary directly.
 
-- `--check` validates firmware, hardware, CA fingerprint, signed boot artifacts, and DKMS status without changing the system.
-- `enable` stages signed systemd-boot Type 1 entries, backs up UEFI Secure Boot variables, enrolls the Omarchy Secure Boot Root CA, untracks Omarchy binaries from `sbctl`, guards `/etc/initcpio/post/sbctl`, and activates Secure Boot entries.
-- `disable` verifies Secure Boot is turned off in firmware (unless `--force` is given), restores standard boot entries, and removes the managed `sbctl` initcpio hook.
-- `status` checks 14 live firmware, kernel, and ESP conditions and exits 0 only when all pass.
+Install the `omarchy-boot-secure` package in Omarchy instead.
 
 ## Requirements
 
