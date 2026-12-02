@@ -524,6 +524,9 @@ func TestPreflightChecks(t *testing.T) {
 		if strings.Contains(errOut, "not signed") {
 			t.Fatalf("missing sbverify must not falsely report unsigned kernel/loader: %q", errOut)
 		}
+		if !strings.Contains(errOut, "\nInstall or reinstall missing packages with: sudo pacman -S sbsigntools\n") {
+			t.Fatalf("stderr missing exact sbsigntools pacman hint: %q", errOut)
+		}
 	})
 
 	t.Run("sbverify_list_error_fails_closed", func(t *testing.T) {
@@ -568,13 +571,21 @@ func TestPreflightChecks(t *testing.T) {
 		}, "Steam Deck"},
 		{"no_tpm", func(h *testHarness) { _ = os.Remove(filepath.Join(h.cfg.DevDir, "tpmrm0")) }, "No TPM 2.0"},
 		{"no_iommu", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups")) }, "IOMMU"},
-		{"missing_efibootmgr", func(h *testHarness) { h.missingBin["efibootmgr"] = true }, `"efibootmgr"`},
+		{"missing_efibootmgr", func(h *testHarness) { h.missingBin["efibootmgr"] = true }, "\nInstall or reinstall missing packages with: sudo pacman -S efibootmgr\n"},
 		{"kernel_extra_sig", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
 		}, "extra signature"},
 		{"loader_extra_sig", func(h *testHarness) {
 			writeFile(t, h.cfg.SignedLoader, []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
-		}, "extra signature"},
+		}, "reinstall systemd-boot-omarchy-signed"},
+		{"missing_sbctl_pkg_hint", func(h *testHarness) {
+			h.missingBin["sbctl"] = true
+		}, "\nInstall or reinstall missing packages with: sudo pacman -S sbctl\n"},
+		{"missing_loader_pkg_hint", func(h *testHarness) {
+			if err := os.Remove(h.cfg.SignedLoader); err != nil {
+				t.Fatal(err)
+			}
+		}, "\nInstall or reinstall missing packages with: sudo pacman -S systemd-boot-omarchy-signed\n"},
 		{"dkms_status_module", func(h *testHarness) {
 			h.dkmsOut = "v4l2loopback/0.13.2, 7.3.6-6-omarchy, x86_64: installed\n"
 		}, "v4l2loopback/0.13.2"},
@@ -603,6 +614,64 @@ func TestPreflightChecks(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDKMSIgnoresOriginalModuleBackupDir(t *testing.T) {
+	t.Run("only_original_module_passes", func(t *testing.T) {
+		h := newTestHarness(t)
+		if err := os.MkdirAll(filepath.Join(h.cfg.DKMSDir, "ipu7-drivers", "original_module"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("expected --check pass with only original_module dir, rc=%d stderr=%s", rc, h.stderr.String())
+		}
+	})
+
+	t.Run("real_version_still_blocked_without_original_module", func(t *testing.T) {
+		h := newTestHarness(t)
+		for _, sub := range []string{"original_module", "r123"} {
+			if err := os.MkdirAll(filepath.Join(h.cfg.DKMSDir, "ipu7-drivers", sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure for real DKMS version")
+		}
+		got := h.stderr.String()
+		if !strings.Contains(got, "ipu7-drivers/r123") {
+			t.Fatalf("stderr %q missing real version ipu7-drivers/r123", got)
+		}
+		if strings.Contains(got, "original_module") {
+			t.Fatalf("stderr %q unexpectedly includes original_module", got)
+		}
+	})
+}
+
+func TestPreflightPackageHintBoundaries(t *testing.T) {
+	t.Run("missing_omarchy_boot_sync_has_no_pacman_hint", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.missingBin["omarchy-boot-sync"] = true
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when omarchy-boot-sync is missing")
+		}
+		if strings.Contains(h.stderr.String(), "sudo pacman -S") {
+			t.Fatalf("stderr %q unexpectedly printed pacman hint for omarchy-boot-sync", h.stderr.String())
+		}
+	})
+
+	t.Run("loader_extra_sig_reports_extra_and_package", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, h.cfg.SignedLoader, []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure for extra loader signature")
+		}
+		got := h.stderr.String()
+		for _, want := range []string{"extra signature", "reinstall systemd-boot-omarchy-signed"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("stderr %q missing %q", got, want)
+			}
+		}
+	})
 }
 
 func TestRootRequirement(t *testing.T) {
