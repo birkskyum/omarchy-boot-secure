@@ -1100,9 +1100,20 @@ func TestStatusAll14Checks(t *testing.T) {
 	t.Run("lockdown_confidentiality_passes", func(t *testing.T) {
 		h := makePassingStatus(t)
 		writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "security", "lockdown"), []byte("none integrity [confidentiality]\n"), 0o644)
-		writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=confidentiality\n"), 0o644)
+		writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=confidentiality iommu.passthrough=0\n"), 0o644)
 		if rc := run([]string{"status"}, h.cfg); rc != 0 {
 			t.Fatalf("expected confidentiality lockdown to pass:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("mixed_dma_and_identity_iommu_groups_pass", func(t *testing.T) {
+		h := makePassingStatus(t)
+		writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected mixed DMA + identity groups with iommu.passthrough=0 to pass:\n%s", h.stdout.String())
+		}
+		if !strings.Contains(h.stdout.String(), "PASS  IOMMU                  1/2 DMA groups (1 identity)") {
+			t.Fatalf("unexpected IOMMU line:\n%s", h.stdout.String())
 		}
 	})
 
@@ -1114,8 +1125,24 @@ func TestStatusAll14Checks(t *testing.T) {
 		{"unsigned_module_taint", func(h *testHarness) {
 			writeFile(t, h.cfg.ProcTainted, []byte("12288\n"), 0o644)
 		}, "unsigned modules"},
-		{"iommu_identity_group", func(h *testHarness) {
+		{"iommu_all_identity", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "0", "type"), []byte("identity\n"), 0o644)
 			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("identity\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_blocked_group", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("blocked\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_non_exact_dma_prefix", func(h *testHarness) {
+			writeFile(t, filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups", "1", "type"), []byte("DMA-bogus\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_passthrough_override", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0 iommu.passthrough=1\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_pt_override", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity iommu.passthrough=0 iommu=pt\n"), 0o644)
+		}, "IOMMU"},
+		{"iommu_missing_passthrough_off", func(h *testHarness) {
+			writeFile(t, h.cfg.ProcCmdline, []byte("root=UUID=1 lockdown=integrity\n"), 0o644)
 		}, "IOMMU"},
 		{"esp_loader_resigned", func(h *testHarness) {
 			writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"), []byte("SIGNED-BY-OMARCHY-CA\nRESIGNED-BY-SBCTL\n"), 0o644)

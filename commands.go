@@ -286,6 +286,29 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 	return hasLockdown && hasIOMMU && hasKexec
 }
 
+// iommuPassthroughOff reports whether /proc/cmdline leaves IOMMU passthrough off.
+func iommuPassthroughOff(tokens []string) bool {
+	off := false
+	for _, tok := range tokens {
+		switch {
+		case tok == "iommu.passthrough=0":
+			off = true
+		case strings.HasPrefix(tok, "iommu.passthrough="):
+			off = false
+		case strings.HasPrefix(tok, "iommu="):
+			for part := range strings.SplitSeq(strings.TrimPrefix(tok, "iommu="), ",") {
+				switch part {
+				case "pt":
+					off = false
+				case "nopt":
+					off = true
+				}
+			}
+		}
+	}
+	return off
+}
+
 func cmdStatus(c *Config) error {
 	failed := false
 	check := func(ok bool, label, detail string) {
@@ -339,7 +362,8 @@ func cmdStatus(c *Config) error {
 	check(tpmDevErr == nil && tpmVer == "2", "TPM 2.0", "version="+tpmVer)
 
 	// 5. IOMMU
-	iommuCnt, dmaCnt := 0, 0
+	cmdlineTokens := strings.Fields(readTrimmed(c.ProcCmdline))
+	iommuCnt, dmaCnt, identityCnt, otherCnt := 0, 0, 0, 0
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
 		for _, e := range entries {
@@ -347,16 +371,27 @@ func cmdStatus(c *Config) error {
 				continue
 			}
 			iommuCnt++
-			typ := readTrimmed(filepath.Join(groupsDir, e.Name(), "type"))
-			if strings.HasPrefix(typ, "DMA") {
+			switch readTrimmed(filepath.Join(groupsDir, e.Name(), "type")) {
+			case "DMA", "DMA-FQ":
 				dmaCnt++
+			case "identity":
+				identityCnt++
+			default:
+				otherCnt++
 			}
 		}
 	}
-	check(iommuCnt > 0 && dmaCnt == iommuCnt, "IOMMU", fmt.Sprintf("%d/%d DMA groups", dmaCnt, iommuCnt))
+	ptOff := iommuPassthroughOff(cmdlineTokens)
+	iommuDetail := fmt.Sprintf("%d/%d DMA groups", dmaCnt, iommuCnt)
+	if identityCnt > 0 {
+		iommuDetail = fmt.Sprintf("%d/%d DMA groups (%d identity)", dmaCnt, iommuCnt, identityCnt)
+	}
+	if !ptOff {
+		iommuDetail += "; iommu.passthrough=0 missing or overridden"
+	}
+	check(iommuCnt > 0 && dmaCnt > 0 && otherCnt == 0 && ptOff, "IOMMU", iommuDetail)
 
 	// 6. lockdown
-	cmdlineTokens := strings.Fields(readTrimmed(c.ProcCmdline))
 	lockdownVal := readTrimmed(filepath.Join(c.SysDir, "kernel", "security", "lockdown"))
 	lockdownOK := false
 	lockdownMode := "off"
