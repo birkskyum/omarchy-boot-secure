@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -80,6 +81,48 @@ func hasTPMSHA256Bank(c *Config) bool {
 	return err == nil && info.IsDir()
 }
 
+const (
+	iortHeaderSize  = 48
+	iortNodeHdrSize = 16
+	iortNodeSMMUV12 = 3
+	iortNodeSMMUV3  = 4
+)
+
+// iortHasSMMU parses an ACPI IORT table (ARM DEN0049) and reports whether it is
+// structurally valid and declares at least one SMMUv1/v2 or SMMUv3 node.
+func iortHasSMMU(raw []byte) bool {
+	if len(raw) < iortHeaderSize || string(raw[0:4]) != "IORT" {
+		return false
+	}
+	tableLen := uint64(binary.LittleEndian.Uint32(raw[4:8]))
+	if tableLen < iortHeaderSize || tableLen > uint64(len(raw)) {
+		return false
+	}
+	numNodes := binary.LittleEndian.Uint32(raw[36:40])
+	nodeOff := uint64(binary.LittleEndian.Uint32(raw[40:44]))
+	if nodeOff < iortHeaderSize || nodeOff > tableLen {
+		return false
+	}
+
+	foundSMMU := false
+	off := nodeOff
+	for range numNodes {
+		if tableLen-off < iortNodeHdrSize {
+			return false
+		}
+		nodeType := raw[off]
+		nodeLen := uint64(binary.LittleEndian.Uint16(raw[off+1 : off+3]))
+		if nodeLen < iortNodeHdrSize || nodeLen > tableLen-off {
+			return false
+		}
+		if nodeType == iortNodeSMMUV12 || nodeType == iortNodeSMMUV3 {
+			foundSMMU = true
+		}
+		off += nodeLen
+	}
+	return foundSMMU
+}
+
 func hasIOMMUHW(c *Config) bool {
 	groupsDir := filepath.Join(c.SysDir, "kernel", "iommu_groups")
 	if entries, err := os.ReadDir(groupsDir); err == nil {
@@ -89,8 +132,15 @@ func hasIOMMUHW(c *Config) bool {
 			}
 		}
 	}
-	for _, table := range []string{"DMAR", "IVRS", "IORT"} {
-		if _, err := os.Stat(filepath.Join(c.SysDir, "firmware", "acpi", "tables", table)); err == nil {
+	switch c.Arch {
+	case "x86_64", "amd64":
+		for _, table := range []string{"DMAR", "IVRS"} {
+			if _, err := os.Stat(filepath.Join(c.SysDir, "firmware", "acpi", "tables", table)); err == nil {
+				return true
+			}
+		}
+	case "aarch64", "arm64":
+		if raw, err := readSystemFile(filepath.Join(c.SysDir, "firmware", "acpi", "tables", "IORT")); err == nil && iortHasSMMU(raw) {
 			return true
 		}
 	}

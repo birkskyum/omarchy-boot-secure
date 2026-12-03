@@ -1664,12 +1664,70 @@ func TestAArch64Support(t *testing.T) {
 		}
 	})
 
-	t.Run("preflight_accepts_acpi_iort_iommu", func(t *testing.T) {
-		h := newAArch64Harness(t, "aarch64")
-		_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups"))
-		writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), []byte("IORT"), 0o644)
-		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
-			t.Fatalf("--check failed with ACPI IORT table: %s", h.stderr.String())
+	buildIORT := func(nodeTypes ...byte) []byte {
+		var body bytes.Buffer
+		for _, nt := range nodeTypes {
+			node := make([]byte, iortNodeHdrSize)
+			node[0] = nt
+			binary.LittleEndian.PutUint16(node[1:3], uint16(len(node)))
+			body.Write(node)
+		}
+		hdr := make([]byte, iortHeaderSize)
+		copy(hdr[0:4], "IORT")
+		binary.LittleEndian.PutUint32(hdr[4:8], uint32(iortHeaderSize+body.Len()))
+		binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(nodeTypes)))
+		binary.LittleEndian.PutUint32(hdr[40:44], iortHeaderSize)
+		return append(hdr, body.Bytes()...)
+	}
+
+	t.Run("preflight_accepts_acpi_iort_with_smmu_node", func(t *testing.T) {
+		for _, smmuType := range []byte{iortNodeSMMUV12, iortNodeSMMUV3} {
+			h := newAArch64Harness(t, "aarch64")
+			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups"))
+			// ITS Group (0), PCI Root Complex (2), and SMMU (3 or 4).
+			writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), buildIORT(0, 2, smmuType), 0o644)
+			if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+				t.Fatalf("--check failed with ACPI IORT SMMU type %d: %s", smmuType, h.stderr.String())
+			}
+		}
+	})
+
+	t.Run("preflight_rejects_acpi_iort_without_smmu_or_malformed", func(t *testing.T) {
+		truncated := buildIORT(iortNodeSMMUV3)
+		truncated = truncated[:len(truncated)-4]
+
+		badNodeLen := buildIORT(iortNodeSMMUV3)
+		binary.LittleEndian.PutUint16(badNodeLen[iortHeaderSize+1:iortHeaderSize+3], 0)
+
+		badSig := buildIORT(iortNodeSMMUV3)
+		copy(badSig[0:4], "NOPE")
+
+		badOff := buildIORT(iortNodeSMMUV3)
+		binary.LittleEndian.PutUint32(badOff[40:44], 12)
+
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{
+			{"its_and_root_complex_only", buildIORT(0, 2)},
+			{"empty_nodes", buildIORT()},
+			{"short_placeholder", []byte("IORT")},
+			{"truncated", truncated},
+			{"zero_node_len", badNodeLen},
+			{"bad_signature", badSig},
+			{"node_offset_inside_header", badOff},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newAArch64Harness(t, "aarch64")
+				_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups"))
+				writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), tc.raw, 0o644)
+				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+					t.Fatalf("expected --check failure for IORT case %s", tc.name)
+				}
+				if !strings.Contains(h.stderr.String(), "IOMMU") {
+					t.Fatalf("expected IOMMU error for IORT case %s, got %q", tc.name, h.stderr.String())
+				}
+			})
 		}
 	})
 
