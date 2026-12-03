@@ -22,9 +22,15 @@ existing Secure Boot efivars with sequential reads and refuses to overwrite an
 existing `/etc/initcpio/post/sbctl` hook that lacks the managed marker.
 
 Setup Mode enrollment uses `sbctl` for UEFI ownership (`PK`, `KEK`, and its
-local `db` certificate alongside Omarchy's Root CA); PCR 7 records only the
-certificate that verified the booted loader and kernel, and `dbx` updates
-remain managed by `fwupd`.
+local `db` certificate alongside Omarchy's Root CA). Per TCG PC Client PFP
+1.06 §3.3.4.8, PCR 7 measures the full contents of `SecureBoot`, `PK`, `KEK`,
+`db`, and `dbx` before the separator, while per-image
+`EV_EFI_VARIABLE_AUTHORITY` events record the certificate that verified each
+booted binary. Enrolling local `sbctl` keys therefore changes PCR 7 on every
+machine and invalidates existing PCR 7-bound TPM unlocks (such as BitLocker or
+`systemd-cryptenroll --tpm2-pcrs=7`); verifiers replay the TPM event log and
+check the authority events rather than comparing against a static PCR 7
+digest. UEFI `dbx` updates remain managed by `fwupd`.
 
 ## Releases
 

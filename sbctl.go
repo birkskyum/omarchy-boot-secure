@@ -159,10 +159,12 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 	}
 
 	if setupMode == 1 {
-		// sbctl always enrolls its local key alongside --custom db certificates;
-		// PCR 7 attests only the certificate that actually verified the booted
-		// loader and kernel (Omarchy Root CA), so the unused local db key does
-		// not affect EAC Linux v2, and UEFI dbx updates remain managed by fwupd.
+		// sbctl always enrolls its local PK, KEK, and db certificate alongside
+		// --custom db certificates. Per TCG PC Client PFP 1.06 §3.3.4.8, PCR 7
+		// measures the full PK, KEK, db, and dbx contents (so enrollment changes
+		// PCR 7 per machine and affects PCR 7-bound TPM unlocks); only the
+		// per-image EV_EFI_VARIABLE_AUTHORITY events record the verifying
+		// certificate (Omarchy Root CA). UEFI dbx updates remain managed by fwupd.
 		_, dbErr := os.Stat(filepath.Join(keysDir, "db", "db.key"))
 		if pkErr != nil || kekErr != nil || dbErr != nil {
 			if _, errOut, err := c.RunCmd("sbctl", "create-keys"); err != nil {
