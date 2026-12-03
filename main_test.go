@@ -1458,6 +1458,14 @@ func TestStatusValidatesType1ConfSemantics(t *testing.T) {
 			"conflicting_uki_key",
 			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\nuki /EFI/Linux/other.efi\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
 		},
+		{
+			"external_devicetree_key",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ndevicetree /dtbs/board.dtb\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"external_devicetree_overlay_key",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ndevicetree-overlay /dtbs/overlay.dtbo\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
 	}
 
 	for _, tc := range cases {

@@ -255,6 +255,9 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 		case "efi", "uki", "uki-url":
 			// systemd-boot rejects entries mixing linux with efi/uki/uki-url (LOADER_BAD).
 			return false
+		case "devicetree", "devicetree-overlay":
+			// Under Secure Boot, aarch64 DTBs are bundled in the signed kernel image, not loaded from external ESP files.
+			return false
 		case "initrd":
 			initrds = append(initrds, val)
 		case "options":
