@@ -53,6 +53,24 @@ func checkEFISignature(c *Config, path string) (extraSig, verified bool, err err
 	return false, verifyErr == nil, nil
 }
 
+// signedKernelInDir returns the signed EFI kernel path inside dir: on
+// aarch64/arm64, linux-omarchy-efi-signed ships vmlinuz.efi.signed beside
+// Limine's raw vmlinuz; on x86_64, vmlinuz itself is the signed PE binary.
+func signedKernelInDir(c *Config, dir string) string {
+	if c.Arch == "aarch64" || c.Arch == "arm64" {
+		efiSigned := filepath.Join(dir, "vmlinuz.efi.signed")
+		if info, err := os.Stat(efiSigned); err == nil && !info.IsDir() && info.Size() > 0 {
+			return efiSigned
+		}
+	}
+	vmlinuz := filepath.Join(dir, "vmlinuz")
+	info, err := os.Stat(vmlinuz)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	return vmlinuz
+}
+
 func storedPreferredVmlinuz(c *Config) string {
 	preferred := ""
 	if out, _, err := c.RunCmd("omarchy-boot-sync", "preferred"); err == nil {
@@ -66,12 +84,7 @@ func storedPreferredVmlinuz(c *Config) string {
 	if err != nil {
 		return ""
 	}
-	vmlinuz := filepath.Join(c.StoreDir, "images", filepath.Base(target), "vmlinuz")
-	info, err := os.Stat(vmlinuz)
-	if err != nil || info.IsDir() {
-		return ""
-	}
-	return vmlinuz
+	return signedKernelInDir(c, filepath.Join(c.StoreDir, "images", filepath.Base(target)))
 }
 
 // hasTPMSHA256Bank reports whether tpm0 exposes an active SHA-256 PCR bank
@@ -372,8 +385,15 @@ func checkPreflight(c *Config) ([]byte, error) {
 		case sigErr != nil:
 			problems = append(problems, fmt.Sprintf("Could not inspect stored kernel image signature (%s): %v.", vmlinuz, sigErr))
 		case extra:
-			problems = append(problems, fmt.Sprintf("Stored kernel image has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl, reinstall linux-omarchy, and run omarchy-boot-rebuild.", vmlinuz))
+			pkgHint := "linux-omarchy"
+			if filepath.Base(vmlinuz) == "vmlinuz.efi.signed" {
+				pkgHint = "linux-omarchy-efi-signed"
+			}
+			problems = append(problems, fmt.Sprintf("Stored kernel image has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl, reinstall %s, and run omarchy-boot-rebuild.", vmlinuz, pkgHint))
 		case !ok:
+			if (c.Arch == "aarch64" || c.Arch == "arm64") && filepath.Base(vmlinuz) == "vmlinuz" {
+				missingPkgs = append(missingPkgs, "linux-omarchy-efi-signed")
+			}
 			problems = append(problems, fmt.Sprintf("Stored kernel image is not signed by the Omarchy Secure Boot Root CA (%s).", vmlinuz))
 		}
 	}

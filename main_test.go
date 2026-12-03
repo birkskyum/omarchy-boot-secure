@@ -1826,6 +1826,65 @@ func TestAArch64Support(t *testing.T) {
 		}
 	})
 
+	t.Run("aarch64_prefers_vmlinuz_efi_signed_beside_raw_vmlinuz", func(t *testing.T) {
+		h := newAArch64Harness(t, "aarch64")
+		signedKernel := []byte("SIGNED-BY-OMARCHY-CA stubble aa64\n")
+		// Raw ARM64 Image stays unsigned at vmlinuz (Limine/UKI); signed stubble
+		// kernel sits beside it at vmlinuz.efi.signed.
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("RAW-ARM64-IMAGE\n"), 0o644)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz.efi.signed"), signedKernel, 0o644)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy", "vmlinuz"), []byte("RAW-ARM64-IMAGE\n"), 0o644)
+		writeFile(t, filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy", "vmlinuz.efi.signed"), signedKernel, 0o644)
+		writeFile(t, filepath.Join(h.cfg.ESPDir, "omarchy-01234567", "live", "vmlinuz"), signedKernel, 0o644)
+
+		if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+			t.Fatalf("--check failed with aarch64 vmlinuz.efi.signed: %s", h.stderr.String())
+		}
+
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected status 0 on aarch64 with vmlinuz.efi.signed, got %d:\n%s", rc, h.stdout.String())
+		}
+
+		// sbctl tracking catches both store and module vmlinuz.efi.signed on aarch64.
+		storeSigned := filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz.efi.signed")
+		modSigned := filepath.Join(h.cfg.ModulesDir, "7.3.6-6-omarchy", "vmlinuz.efi.signed")
+		raw, _ := json.Marshal(map[string]sbctlFileEntry{
+			storeSigned: {File: storeSigned, OutputFile: storeSigned},
+			modSigned:   {File: modSigned, OutputFile: modSigned},
+		})
+		writeFile(t, h.cfg.SBCTLFilesJSON, raw, 0o644)
+		tracked, err := sbctlTrackedOmarchyPaths(h.cfg)
+		if err != nil {
+			t.Fatalf("sbctlTrackedOmarchyPaths failed: %v", err)
+		}
+		if !slices.Contains(tracked, storeSigned) || !slices.Contains(tracked, modSigned) {
+			t.Fatalf("expected vmlinuz.efi.signed paths in tracked list, got %v", tracked)
+		}
+
+		// Without vmlinuz.efi.signed, preflight fails closed and suggests linux-omarchy-efi-signed.
+		_ = os.Remove(storeSigned)
+		h.stderr.Reset()
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when only unsigned raw vmlinuz is present")
+		}
+		if !strings.Contains(h.stderr.String(), "linux-omarchy-efi-signed") {
+			t.Fatalf("expected linux-omarchy-efi-signed hint in preflight error, got:\n%s", h.stderr.String())
+		}
+	})
+
+	t.Run("x86_64_ignores_stray_vmlinuz_efi_signed", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz"), []byte("UNSIGNED-X64\n"), 0o644)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "images", "live", "vmlinuz.efi.signed"), []byte("SIGNED-BY-OMARCHY-CA\n"), 0o644)
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("x86_64 must ignore stray vmlinuz.efi.signed and fail closed on unsigned vmlinuz")
+		}
+	})
+
 	t.Run("unsupported_arch_fails_closed_in_status_and_sbctl", func(t *testing.T) {
 		h := newTestHarness(t)
 		h.cfg.Arch = "riscv64"

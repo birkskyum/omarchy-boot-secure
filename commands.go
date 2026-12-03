@@ -505,11 +505,12 @@ func cmdStatus(c *Config) error {
 
 	// 9. running kernel (on-disk image matching uname -r)
 	kver := c.KernelRelease()
-	runningVmlinuz := filepath.Join(c.ModulesDir, kver, "vmlinuz")
 	runningOK := false
 	if kver != "" && caErr == nil {
-		extra, ok, sigErr := checkEFISignature(c, runningVmlinuz)
-		runningOK = sigErr == nil && !extra && ok
+		if runningVmlinuz := signedKernelInDir(c, filepath.Join(c.ModulesDir, kver)); runningVmlinuz != "" {
+			extra, ok, sigErr := checkEFISignature(c, runningVmlinuz)
+			runningOK = sigErr == nil && !extra && ok
+		}
 	}
 	check(runningOK, "running kernel", kver)
 
