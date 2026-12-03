@@ -13,10 +13,18 @@ CA files against its pinned SHA-256 fingerprint before reading or writing
 UEFI Secure Boot state. It never accepts an unpinned Root CA unless
 `OMARCHY_BOOT_CA_SHA256` is explicitly set for lab testing.
 
-Before enrolling keys, it stages and verifies signed `systemd-boot` Type 1
-entries, backs up existing Secure Boot efivars with sequential reads, and
-refuses to overwrite an existing `/etc/initcpio/post/sbctl` hook that lacks
-the managed marker.
+In Setup Mode, it publishes and verifies signed `systemd-boot` Type 1 entries
+before enrolling keys so power loss never leaves an unsigned entry active. In
+User Mode (where firmware may already be enforcing existing `sbctl` keys), it
+appends Omarchy's Root CA to `db` first so a refused or failed enrollment
+never overwrites an active owner-signed loader. In both modes, it backs up
+existing Secure Boot efivars with sequential reads and refuses to overwrite an
+existing `/etc/initcpio/post/sbctl` hook that lacks the managed marker.
+
+Setup Mode enrollment uses `sbctl` for UEFI ownership (`PK`, `KEK`, and its
+local `db` certificate alongside Omarchy's Root CA); PCR 7 records only the
+certificate that verified the booted loader and kernel, and `dbx` updates
+remain managed by `fwupd`.
 
 ## Releases
 

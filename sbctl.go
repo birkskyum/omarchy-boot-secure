@@ -159,6 +159,10 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 	}
 
 	if setupMode == 1 {
+		// sbctl always enrolls its local key alongside --custom db certificates;
+		// PCR 7 attests only the certificate that actually verified the booted
+		// loader and kernel (Omarchy Root CA), so the unused local db key does
+		// not affect EAC Linux v2, and UEFI dbx updates remain managed by fwupd.
 		_, dbErr := os.Stat(filepath.Join(keysDir, "db", "db.key"))
 		if pkErr != nil || kekErr != nil || dbErr != nil {
 			if _, errOut, err := c.RunCmd("sbctl", "create-keys"); err != nil {
@@ -169,6 +173,9 @@ func enrollCA(c *Config, caDER []byte) (retErr error) {
 		}
 
 		args := []string{"enroll-keys", "--microsoft", "--custom", "--ignore-immutable"}
+		// Skip --firmware-builtin on ASUS/Gigabyte: some boards write duplicate
+		// builtin-db entries into Vendor Keys and reject boot with a Secure Boot
+		// Violation before systemd-boot loads.
 		if !isASUSOrGigabyte(c) {
 			hasDefaults, defErr := hasDefaultEFIVars(c)
 			if defErr != nil {
@@ -302,7 +309,12 @@ func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
 	}
 
 	ns, nsErr := readNamespace(c)
-	espClean := filepath.Clean(c.espDir())
+	esp, boot, err := c.bootPartitions()
+	if err != nil {
+		return nil, err
+	}
+	espClean := filepath.Clean(esp)
+	bootClean := filepath.Clean(boot)
 	storeClean := filepath.Clean(c.StoreDir)
 	modClean := filepath.Clean(c.ModulesDir)
 	signedLoader := filepath.Clean(c.SignedLoader)
@@ -317,7 +329,7 @@ func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
 	fallbackOurs := false
 	nsPrefixLower := ""
 	if nsErr == nil && ns != "" {
-		nsPrefixLower = strings.ToLower(filepath.Join(espClean, "omarchy-"+ns) + string(filepath.Separator))
+		nsPrefixLower = strings.ToLower(filepath.Join(bootClean, "omarchy-"+ns) + string(filepath.Separator))
 	}
 	imagesDir := filepath.Join(storeClean, "images")
 
@@ -335,11 +347,17 @@ func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
 		}
 		if pLower == fallbackLoaderLower {
 			if !fallbackChecked {
-				ours, fbErr := fallbackLoaderIsOurs(fallbackLoader)
-				if fbErr != nil {
-					return false, fbErr
+				// Match omarchy-boot-sync fallback_ours: never claim EFI/BOOT
+				// on a split XBOOTLDR layout or beside EFI/Microsoft.
+				if bootClean != espClean || hasEFIMicrosoft(espClean) {
+					fallbackOurs = false
+				} else {
+					ours, fbErr := fallbackLoaderIsOurs(fallbackLoader)
+					if fbErr != nil {
+						return false, fbErr
+					}
+					fallbackOurs = ours
 				}
-				fallbackOurs = ours
 				fallbackChecked = true
 			}
 			return fallbackOurs, nil

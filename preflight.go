@@ -243,24 +243,30 @@ func detectDKMS(c *Config) ([]string, error) {
 	return res, nil
 }
 
-// hasWindowsBootManager checks for EFI/Microsoft/Boot/bootmgfw.efi on the ESP
-// case-insensitively so it works on both VFAT and case-sensitive filesystems.
-func hasWindowsBootManager(c *Config) bool {
-	cur := c.espDir()
-	parts := []string{"EFI", "Microsoft", "Boot", "bootmgfw.efi"}
+// hasEFISubpath walks parts case-insensitively under root so checks work on
+// both VFAT and case-sensitive filesystems. When allowAnyLast is true, the
+// final component matches either a file or a directory (matching shell -e).
+func hasEFISubpath(root string, allowAnyLast bool, parts ...string) bool {
+	if root == "" || len(parts) == 0 {
+		return false
+	}
+	cur := root
 	for i, want := range parts {
 		entries, err := os.ReadDir(cur)
 		if err != nil {
 			return false
 		}
 		found := ""
+		isLast := i == len(parts)-1
 		for _, e := range entries {
 			if strings.EqualFold(e.Name(), want) {
-				isLast := i == len(parts)-1
-				if isLast && !e.IsDir() {
-					return true
+				if isLast {
+					if allowAnyLast || !e.IsDir() {
+						return true
+					}
+					continue
 				}
-				if !isLast && e.IsDir() {
+				if e.IsDir() {
 					found = filepath.Join(cur, e.Name())
 					break
 				}
@@ -272,6 +278,16 @@ func hasWindowsBootManager(c *Config) bool {
 		cur = found
 	}
 	return false
+}
+
+// hasWindowsBootManager checks for EFI/Microsoft/Boot/bootmgfw.efi on the ESP.
+func hasWindowsBootManager(c *Config) bool {
+	return hasEFISubpath(c.espDir(), false, "EFI", "Microsoft", "Boot", "bootmgfw.efi")
+}
+
+// hasEFIMicrosoft matches omarchy-boot-sync fallback_ours (-e $ESP/EFI/Microsoft).
+func hasEFIMicrosoft(esp string) bool {
+	return hasEFISubpath(esp, true, "EFI", "Microsoft")
 }
 
 func checkPreflight(c *Config) ([]byte, error) {
@@ -291,6 +307,10 @@ func checkPreflight(c *Config) ([]byte, error) {
 		problems = append(problems, "This machine does not boot systemd-boot. Switch first via Update > Secure Bootloader (omarchy-update-secure-bootloader).")
 	} else if phase := stateGet(c, "phase"); phase != "active" {
 		problems = append(problems, fmt.Sprintf("The switch to systemd-boot is not finished yet (phase=%s).", phase))
+	}
+
+	if _, _, partErr := c.bootPartitions(); partErr != nil {
+		problems = append(problems, partErr.Error())
 	}
 
 	journal := filepath.Join(c.StoreDir, "restore", "journal")

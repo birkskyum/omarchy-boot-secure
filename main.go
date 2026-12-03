@@ -30,6 +30,7 @@ func (e *exitError) Error() string { return e.msg }
 type Config struct {
 	StoreDir         string
 	ESPDir           string
+	BootDir          string
 	ModulesDir       string
 	SysDir           string
 	DevDir           string
@@ -68,12 +69,48 @@ func (c *Config) outf(f string, args ...any) { _, _ = fmt.Fprintf(c.Stdout, f, a
 func (c *Config) errln(args ...any)          { _, _ = fmt.Fprintln(c.Stderr, args...) }
 func (c *Config) errf(f string, args ...any) { _, _ = fmt.Fprintf(c.Stderr, f, args...) }
 
-func (c *Config) espDir() string {
+// bootPartitions resolves (ESP, BOOT) matching bin/omarchy-boot-sync:
+// explicit Config/env overrides first, then omarchy-boot-partitions (failing
+// closed on refusal or malformed output), and detectESP only when
+// omarchy-boot-partitions is absent on older installs.
+func (c *Config) bootPartitions() (string, string, error) {
 	if c.ESPDir != "" {
-		return c.ESPDir
+		boot := c.BootDir
+		if boot == "" {
+			boot = c.ESPDir
+		}
+		return c.ESPDir, boot, nil
 	}
-	c.ESPDir = detectESP("/proc/mounts")
-	return c.ESPDir
+	if _, err := c.LookPath("omarchy-boot-partitions"); err == nil {
+		out, errOut, err := c.RunCmd("omarchy-boot-partitions")
+		if err != nil {
+			return "", "", fmt.Errorf("omarchy-boot-partitions failed: %s", formatCmdErr(errOut, err))
+		}
+		line := strings.TrimSpace(string(out))
+		parts := strings.Split(line, "\t")
+		if len(parts) != 2 || strings.ContainsAny(line, "\n\r") || !filepath.IsAbs(parts[0]) || !filepath.IsAbs(parts[1]) {
+			return "", "", fmt.Errorf("unexpected omarchy-boot-partitions output %q", line)
+		}
+		c.ESPDir = filepath.Clean(parts[0])
+		if c.BootDir == "" {
+			c.BootDir = filepath.Clean(parts[1])
+		}
+		return c.ESPDir, c.BootDir, nil
+	}
+	esp := detectESP("/proc/mounts")
+	c.ESPDir = esp
+	if c.BootDir == "" {
+		c.BootDir = esp
+	}
+	return c.ESPDir, c.BootDir, nil
+}
+
+func (c *Config) espDir() string {
+	esp, _, err := c.bootPartitions()
+	if err != nil {
+		return ""
+	}
+	return esp
 }
 
 func defaultArch() string {
@@ -133,6 +170,7 @@ func defaultConfig() *Config {
 	return &Config{
 		StoreDir:         "/var/lib/omarchy/boot",
 		ESPDir:           os.Getenv("OMARCHY_BOOT_ESP"),
+		BootDir:          os.Getenv("OMARCHY_BOOT_XBOOTLDR"),
 		ModulesDir:       "/usr/lib/modules",
 		SysDir:           "/sys",
 		DevDir:           "/dev",

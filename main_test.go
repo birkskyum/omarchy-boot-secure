@@ -135,6 +135,8 @@ type testHarness struct {
 	sbverifyListErr error
 	sbctlConfJSON   string
 	sbctlConfErr    error
+	bootPartOut     string
+	bootPartErr     error
 }
 
 func newTestHarness(t *testing.T) *testHarness {
@@ -262,6 +264,15 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 	switch name {
 	case "omarchy-boot-backend":
 		return []byte(h.backend + "\n"), nil, nil
+	case "omarchy-boot-partitions":
+		if h.bootPartErr != nil {
+			return nil, []byte(h.bootPartErr.Error()), h.bootPartErr
+		}
+		if h.bootPartOut != "" {
+			return []byte(h.bootPartOut), nil, nil
+		}
+		esp := filepath.Join(h.root, "esp")
+		return []byte(esp + "\t" + esp + "\n"), nil, nil
 	case "omarchy-pkg-present":
 		if len(args) > 0 && args[0] == "linux-t2" && h.t2Present {
 			return nil, nil, nil
@@ -1608,8 +1619,13 @@ func TestResolveSBCTLPathsLegacyDir(t *testing.T) {
 
 func TestDefaultConfigEnvOverrides(t *testing.T) {
 	t.Setenv("OMARCHY_BOOT_ESP", "/custom/esp")
+	t.Setenv("OMARCHY_BOOT_XBOOTLDR", "/custom/boot")
 	t.Setenv("OMARCHY_PATH", "/opt/omarchy")
 	cfg := defaultConfig()
+	esp, boot, err := cfg.bootPartitions()
+	if err != nil || esp != "/custom/esp" || boot != "/custom/boot" {
+		t.Fatalf("bootPartitions() = (%q, %q, %v), want (/custom/esp, /custom/boot, nil)", esp, boot, err)
+	}
 	if cfg.espDir() != "/custom/esp" {
 		t.Fatalf("espDir() = %q, want /custom/esp", cfg.espDir())
 	}
@@ -1820,6 +1836,134 @@ func TestAArch64Support(t *testing.T) {
 		}
 		if !strings.Contains(h.stdout.String(), "unsupported architecture") {
 			t.Fatalf("expected unsupported architecture detail in status output:\n%s", h.stdout.String())
+		}
+	})
+}
+
+func TestSplitXBOOTLDRLayout(t *testing.T) {
+	newSplitHarness := func(t *testing.T) (*testHarness, string, string) {
+		t.Helper()
+		h := newTestHarness(t)
+		esp := filepath.Join(h.root, "efi")
+		boot := filepath.Join(h.root, "xbootldr")
+		h.cfg.ESPDir = ""
+		h.bootPartOut = esp + "\t" + boot + "\n"
+
+		// Loader lives on ESP (/efi); Type 1 kernel, initrd, and entry live on XBOOTLDR (/boot).
+		writeFile(t, filepath.Join(esp, "EFI", "systemd", "systemd-bootx64.efi"), []byte("SIGNED-BY-OMARCHY-CA loader\n"), 0o644)
+		writeFile(t, filepath.Join(esp, "EFI", "Microsoft", "Boot", "bootmgfw.efi"), []byte("win\n"), 0o644)
+		writeFile(t, filepath.Join(boot, "omarchy-01234567", "live", "vmlinuz"), []byte("SIGNED-BY-OMARCHY-CA\n"), 0o644)
+		writeFile(t, filepath.Join(boot, "omarchy-01234567", "live", "initramfs.img"), []byte("initramfs\n"), 0o644)
+		writeFile(t, filepath.Join(boot, "loader", "entries", "omarchy-01234567-live.conf"),
+			[]byte("title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 rw lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n"), 0o644)
+		return h, esp, boot
+	}
+
+	t.Run("status_all_14_pass_on_split_layout", func(t *testing.T) {
+		h, esp, boot := newSplitHarness(t)
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected status 0 on split XBOOTLDR layout, got %d:\n%s", rc, h.stdout.String())
+		}
+		out := h.stdout.String()
+		if !strings.Contains(out, filepath.Join(esp, "EFI", "systemd", "systemd-bootx64.efi")) {
+			t.Fatalf("expected ESP loader path under %s:\n%s", esp, out)
+		}
+		if !strings.Contains(out, filepath.Join(boot, "omarchy-01234567", "live", "vmlinuz")) {
+			t.Fatalf("expected BOOT kernel path under %s:\n%s", boot, out)
+		}
+	})
+
+	t.Run("sbctl_tracks_xbootldr_kernel_and_ignores_split_fallback", func(t *testing.T) {
+		h, esp, boot := newSplitHarness(t)
+		// Remove EFI/Microsoft so this test exercises the split-layout guard independently.
+		_ = os.RemoveAll(filepath.Join(esp, "EFI", "Microsoft"))
+		bootKernel := filepath.Join(boot, "omarchy-01234567", "live", "vmlinuz")
+		espLoader := filepath.Join(esp, "EFI", "systemd", "systemd-bootx64.efi")
+		espFallback := filepath.Join(esp, "EFI", "BOOT", "BOOTX64.EFI")
+		writeFile(t, espFallback, []byte("systemd-boot binary\n"), 0o644)
+
+		raw, _ := json.Marshal(map[string]sbctlFileEntry{
+			bootKernel:  {File: bootKernel, OutputFile: bootKernel},
+			espLoader:   {File: espLoader, OutputFile: espLoader},
+			espFallback: {File: espFallback, OutputFile: espFallback},
+		})
+		writeFile(t, h.cfg.SBCTLFilesJSON, raw, 0o644)
+
+		tracked, err := sbctlTrackedOmarchyPaths(h.cfg)
+		if err != nil {
+			t.Fatalf("sbctlTrackedOmarchyPaths error: %v", err)
+		}
+		if !slices.Contains(tracked, bootKernel) || !slices.Contains(tracked, espLoader) {
+			t.Fatalf("expected boot kernel and ESP loader tracked, got %v", tracked)
+		}
+		if slices.Contains(tracked, espFallback) {
+			t.Fatalf("must not treat fallback loader as ours on split XBOOTLDR layout: %v", tracked)
+		}
+	})
+
+	t.Run("sbctl_ignores_fallback_beside_windows_on_single_esp", func(t *testing.T) {
+		h := newTestHarness(t)
+		writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "Microsoft", "Boot", "bootmgfw.efi"), []byte("win\n"), 0o644)
+		espFallback := filepath.Join(h.cfg.ESPDir, "EFI", "BOOT", "BOOTX64.EFI")
+		writeFile(t, espFallback, []byte("systemd-boot binary\n"), 0o644)
+
+		raw, _ := json.Marshal(map[string]sbctlFileEntry{
+			espFallback: {File: espFallback, OutputFile: espFallback},
+		})
+		writeFile(t, h.cfg.SBCTLFilesJSON, raw, 0o644)
+
+		tracked, err := sbctlTrackedOmarchyPaths(h.cfg)
+		if err != nil {
+			t.Fatalf("sbctlTrackedOmarchyPaths error: %v", err)
+		}
+		if slices.Contains(tracked, espFallback) {
+			t.Fatalf("must not treat fallback loader as ours beside EFI/Microsoft: %v", tracked)
+		}
+	})
+
+	t.Run("omarchy_boot_partitions_refusal_fails_closed", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.ESPDir = ""
+		h.bootPartErr = errors.New("/boot is not mounted")
+
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when omarchy-boot-partitions refuses")
+		}
+		if !strings.Contains(h.stderr.String(), "/boot is not mounted") {
+			t.Fatalf("expected omarchy-boot-partitions error in stderr, got %q", h.stderr.String())
+		}
+
+		h.stdout.Reset()
+		if rc := run([]string{"status"}, h.cfg); rc == 0 {
+			t.Fatalf("expected status failure when omarchy-boot-partitions refuses")
+		}
+		if !strings.Contains(h.stdout.String(), "FAIL  ESP loader") || !strings.Contains(h.stdout.String(), "FAIL  ESP kernel") {
+			t.Fatalf("expected FAIL ESP loader and ESP kernel in:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("omarchy_boot_partitions_multiline_output_fails_closed", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.ESPDir = ""
+		h.bootPartOut = "/efi\t/boot\nextra\n"
+		if _, _, err := h.cfg.bootPartitions(); err == nil {
+			t.Fatalf("expected error on multi-line omarchy-boot-partitions output")
+		}
+	})
+
+	t.Run("boot_dir_override_preserved_without_esp_override", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.ESPDir = ""
+		h.cfg.BootDir = "/custom/boot"
+		h.bootPartOut = "/efi\t/boot\n"
+		esp, boot, err := h.cfg.bootPartitions()
+		if err != nil || esp != "/efi" || boot != "/custom/boot" {
+			t.Fatalf("bootPartitions() = (%q, %q, %v), want (/efi, /custom/boot, nil)", esp, boot, err)
 		}
 	})
 }

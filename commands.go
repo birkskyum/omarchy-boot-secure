@@ -522,8 +522,10 @@ func cmdStatus(c *Config) error {
 	check(taintErr == nil && (taint&8192) == 0, "unsigned modules", fmt.Sprintf("tainted=%d", taint))
 
 	// 11. ESP loader
-	esp := c.espDir()
-	if suffix, ok := efiArchSuffix(c.Arch); !ok {
+	esp, boot, partErr := c.bootPartitions()
+	if partErr != nil {
+		check(false, "ESP loader", partErr.Error())
+	} else if suffix, ok := efiArchSuffix(c.Arch); !ok {
 		check(false, "ESP loader", fmt.Sprintf("unsupported architecture %q", c.Arch))
 	} else {
 		espLoader := filepath.Join(esp, "EFI", "systemd", "systemd-boot"+suffix+".efi")
@@ -539,26 +541,29 @@ func cmdStatus(c *Config) error {
 		}
 	}
 
-	// 12. ESP kernel + Type 1 entry & initramfs
+	// 12. ESP/XBOOTLDR kernel + Type 1 entry & initramfs
 	ns, nsErr := readNamespace(c)
 	storedVmlinuz := storedPreferredVmlinuz(c)
-	if nsErr != nil || storedVmlinuz == "" {
+	switch {
+	case partErr != nil:
+		check(false, "ESP kernel", partErr.Error())
+	case nsErr != nil || storedVmlinuz == "":
 		check(false, "ESP kernel", "no stored preferred boot image")
-	} else {
+	default:
 		liveID := filepath.Base(filepath.Dir(storedVmlinuz))
-		espDir := filepath.Join(esp, "omarchy-"+ns, liveID)
-		espKernel := filepath.Join(espDir, "vmlinuz")
-		espInitrd := filepath.Join(espDir, "initramfs.img")
-		espConf := filepath.Join(esp, "loader", "entries", "omarchy-"+ns+"-"+liveID+".conf")
-		if _, err := os.Stat(espKernel); errors.Is(err, os.ErrPermission) {
-			check(false, "ESP kernel", espKernel+" (permission denied; run with sudo)")
+		bootImgDir := filepath.Join(boot, "omarchy-"+ns, liveID)
+		bootKernel := filepath.Join(bootImgDir, "vmlinuz")
+		bootInitrd := filepath.Join(bootImgDir, "initramfs.img")
+		bootConf := filepath.Join(boot, "loader", "entries", "omarchy-"+ns+"-"+liveID+".conf")
+		if _, err := os.Stat(bootKernel); errors.Is(err, os.ErrPermission) {
+			check(false, "ESP kernel", bootKernel+" (permission denied; run with sudo)")
 		} else {
 			kernelOK := false
-			if caErr == nil && filesEqual(storedVmlinuz, espKernel) && nonEmptyFile(espInitrd) && validType1Conf(esp, espConf, ns, liveID) {
-				extra, ok, sigErr := checkEFISignature(c, espKernel)
+			if caErr == nil && filesEqual(storedVmlinuz, bootKernel) && nonEmptyFile(bootInitrd) && validType1Conf(boot, bootConf, ns, liveID) {
+				extra, ok, sigErr := checkEFISignature(c, bootKernel)
 				kernelOK = sigErr == nil && !extra && ok
 			}
-			check(kernelOK, "ESP kernel", espKernel)
+			check(kernelOK, "ESP kernel", bootKernel)
 		}
 	}
 
