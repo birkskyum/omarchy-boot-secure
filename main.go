@@ -70,9 +70,9 @@ func (c *Config) errln(args ...any)          { _, _ = fmt.Fprintln(c.Stderr, arg
 func (c *Config) errf(f string, args ...any) { _, _ = fmt.Fprintf(c.Stderr, f, args...) }
 
 // bootPartitions resolves (ESP, BOOT) matching bin/omarchy-boot-sync:
-// explicit Config/env overrides first, then omarchy-boot-partitions (failing
-// closed on refusal or malformed output), and detectESP only when
-// omarchy-boot-partitions is absent on older installs.
+// explicit Config/env overrides first (OMARCHY_BOOT_XBOOTLDR applies only when
+// OMARCHY_BOOT_ESP is set), otherwise omarchy-boot-partitions (failing closed
+// when absent, refusing, or returning malformed output).
 func (c *Config) bootPartitions() (string, string, error) {
 	if c.ESPDir != "" {
 		boot := c.BootDir
@@ -81,27 +81,17 @@ func (c *Config) bootPartitions() (string, string, error) {
 		}
 		return c.ESPDir, boot, nil
 	}
-	if _, err := c.LookPath("omarchy-boot-partitions"); err == nil {
-		out, errOut, err := c.RunCmd("omarchy-boot-partitions")
-		if err != nil {
-			return "", "", fmt.Errorf("omarchy-boot-partitions failed: %s", formatCmdErr(errOut, err))
-		}
-		line := strings.TrimSpace(string(out))
-		parts := strings.Split(line, "\t")
-		if len(parts) != 2 || strings.ContainsAny(line, "\n\r") || !filepath.IsAbs(parts[0]) || !filepath.IsAbs(parts[1]) {
-			return "", "", fmt.Errorf("unexpected omarchy-boot-partitions output %q", line)
-		}
-		c.ESPDir = filepath.Clean(parts[0])
-		if c.BootDir == "" {
-			c.BootDir = filepath.Clean(parts[1])
-		}
-		return c.ESPDir, c.BootDir, nil
+	out, errOut, err := c.RunCmd("omarchy-boot-partitions")
+	if err != nil {
+		return "", "", fmt.Errorf("omarchy-boot-partitions failed: %s", formatCmdErr(errOut, err))
 	}
-	esp := detectESP("/proc/mounts")
-	c.ESPDir = esp
-	if c.BootDir == "" {
-		c.BootDir = esp
+	line := strings.TrimSpace(string(out))
+	parts := strings.Split(line, "\t")
+	if len(parts) != 2 || strings.ContainsAny(line, "\n\r") || !filepath.IsAbs(parts[0]) || !filepath.IsAbs(parts[1]) {
+		return "", "", fmt.Errorf("unexpected omarchy-boot-partitions output %q", line)
 	}
+	c.ESPDir = filepath.Clean(parts[0])
+	c.BootDir = filepath.Clean(parts[1])
 	return c.ESPDir, c.BootDir, nil
 }
 
@@ -145,20 +135,6 @@ func defaultSignedLoader(arch string) string {
 
 func readSystemFile(path string) ([]byte, error) {
 	return os.ReadFile(path) //nolint:gosec // reads controlled system paths from Config
-}
-
-func detectESP(procMounts string) string {
-	data, err := readSystemFile(procMounts)
-	if err != nil {
-		return "/boot"
-	}
-	for line := range strings.SplitSeq(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[1] == "/efi" && fields[2] == "vfat" {
-			return "/efi"
-		}
-	}
-	return "/boot"
 }
 
 func defaultConfig() *Config {

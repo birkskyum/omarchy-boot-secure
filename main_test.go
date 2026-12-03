@@ -265,6 +265,9 @@ func (h *testHarness) runCmd(name string, args ...string) ([]byte, []byte, error
 	case "omarchy-boot-backend":
 		return []byte(h.backend + "\n"), nil, nil
 	case "omarchy-boot-partitions":
+		if h.missingBin[name] {
+			return nil, nil, exec.ErrNotFound
+		}
 		if h.bootPartErr != nil {
 			return nil, []byte(h.bootPartErr.Error()), h.bootPartErr
 		}
@@ -1370,20 +1373,6 @@ func TestStatusAll14Checks(t *testing.T) {
 	}
 }
 
-func TestDetectESP(t *testing.T) {
-	dir := t.TempDir()
-	m1 := filepath.Join(dir, "mounts-efi")
-	writeFile(t, m1, []byte("/dev/nvme0n1p1 /efi vfat rw 0 0\n"), 0o644)
-	if got := detectESP(m1); got != "/efi" {
-		t.Fatalf("got %q, want /efi", got)
-	}
-	m2 := filepath.Join(dir, "mounts-boot")
-	writeFile(t, m2, []byte("/dev/nvme0n1p1 /boot vfat rw 0 0\n"), 0o644)
-	if got := detectESP(m2); got != "/boot" {
-		t.Fatalf("got %q, want /boot", got)
-	}
-}
-
 func TestDisableRefusesPendingRebootUntilNextBoot(t *testing.T) {
 	h := newTestHarness(t)
 	if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
@@ -1633,6 +1622,19 @@ func TestDefaultConfigEnvOverrides(t *testing.T) {
 	wantPEM := "/opt/omarchy/default/boot/omarchy-secure-boot-ca.pem"
 	if cfg.CADER != wantDER || cfg.CAPEM != wantPEM {
 		t.Fatalf("CA paths = (%q, %q), want (%q, %q)", cfg.CADER, cfg.CAPEM, wantDER, wantPEM)
+	}
+
+	t.Setenv("OMARCHY_BOOT_ESP", "")
+	t.Setenv("OMARCHY_BOOT_XBOOTLDR", "/custom/boot")
+	cfgOnlyBoot := defaultConfig()
+	cfgOnlyBoot.RunCmd = func(name string, _ ...string) ([]byte, []byte, error) {
+		if name != "omarchy-boot-partitions" {
+			return nil, nil, errors.New("unexpected command: " + name)
+		}
+		return []byte("/efi\t/boot\n"), nil, nil
+	}
+	if esp, boot, err := cfgOnlyBoot.bootPartitions(); err != nil || esp != "/efi" || boot != "/boot" {
+		t.Fatalf("bootPartitions() with only OMARCHY_BOOT_XBOOTLDR = (%q, %q, %v), want (/efi, /boot, nil)", esp, boot, err)
 	}
 }
 
@@ -1956,14 +1958,15 @@ func TestSplitXBOOTLDRLayout(t *testing.T) {
 		}
 	})
 
-	t.Run("boot_dir_override_preserved_without_esp_override", func(t *testing.T) {
+	t.Run("omarchy_boot_partitions_missing_fails_closed", func(t *testing.T) {
 		h := newTestHarness(t)
 		h.cfg.ESPDir = ""
-		h.cfg.BootDir = "/custom/boot"
-		h.bootPartOut = "/efi\t/boot\n"
-		esp, boot, err := h.cfg.bootPartitions()
-		if err != nil || esp != "/efi" || boot != "/custom/boot" {
-			t.Fatalf("bootPartitions() = (%q, %q, %v), want (/efi, /custom/boot, nil)", esp, boot, err)
+		h.missingBin["omarchy-boot-partitions"] = true
+		if _, _, err := h.cfg.bootPartitions(); err == nil {
+			t.Fatalf("expected error when omarchy-boot-partitions is missing")
+		}
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when omarchy-boot-partitions is missing")
 		}
 	})
 }
