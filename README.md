@@ -1,6 +1,6 @@
 # omarchy-boot-secure
 
-Opt-in Secure Boot setup, teardown, and posture verification for Omarchy on x86_64.
+Opt-in Secure Boot setup, teardown, and posture verification for Omarchy on x86_64 and aarch64.
 
 ## Usage
 
@@ -10,8 +10,8 @@ Install the `omarchy-boot-secure` package in Omarchy instead.
 
 ## Requirements
 
-- x86_64 UEFI machine running `systemd-boot` (`phase=active`)
-- TPM 2.0 (with an active SHA-256 PCR bank) and hardware IOMMU (Intel VT-d or AMD-Vi)
+- x86_64 or aarch64 UEFI machine running `systemd-boot` (`phase=active`)
+- TPM 2.0 (with an active SHA-256 PCR bank) and hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU)
 - `sbctl`, `sbverify` (`sbsigntools`), `efibootmgr`, and `omarchy-boot-sync`
 - Omarchy Secure Boot Root CA at `/usr/share/omarchy/default/boot/omarchy-secure-boot-ca.{der,pem}`
 

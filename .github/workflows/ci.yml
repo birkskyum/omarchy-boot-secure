@@ -146,8 +146,10 @@ jobs:
           distribution: goreleaser
           version: ${{ env.GORELEASER_VERSION }}
           args: release --snapshot --clean --skip=sign
-      - name: The built binary runs
-        run: ./dist/omarchy-boot-secure_linux_amd64_v1/omarchy-boot-secure --version
+      - name: The built binaries exist and amd64 runs
+        run: |
+          ./dist/omarchy-boot-secure_linux_amd64_v1/omarchy-boot-secure --version
+          find dist -path '*_linux_arm64*/omarchy-boot-secure' -perm -111 | grep -q .
 
   ci:
     name: ci

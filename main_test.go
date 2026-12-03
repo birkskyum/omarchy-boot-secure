@@ -564,7 +564,7 @@ func TestPreflightChecks(t *testing.T) {
 		mutate func(*testHarness)
 		want   string
 	}{
-		{"wrong_arch", func(h *testHarness) { h.cfg.Arch = "aarch64" }, "x86_64 only"},
+		{"wrong_arch", func(h *testHarness) { h.cfg.Arch = "riscv64" }, "x86_64 and aarch64 only"},
 		{"bios_mode", func(h *testHarness) { _ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "firmware", "efi")) }, "BIOS mode"},
 		{"limine_backend", func(h *testHarness) { h.backend = "limine" }, "omarchy-update-secure-bootloader"},
 		{"phase_staged", func(h *testHarness) {
@@ -1458,6 +1458,14 @@ func TestStatusValidatesType1ConfSemantics(t *testing.T) {
 			"conflicting_uki_key",
 			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\nuki /EFI/Linux/other.efi\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
 		},
+		{
+			"external_devicetree_key",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ndevicetree /dtbs/board.dtb\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
+		{
+			"external_devicetree_overlay_key",
+			"title Omarchy\nlinux /omarchy-01234567/live/vmlinuz\ndevicetree-overlay /dtbs/overlay.dtbo\ninitrd /omarchy-01234567/live/initramfs.img\noptions root=UUID=1 lockdown=integrity iommu.passthrough=0 sysctl.kernel.kexec_load_disabled=1\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1624,4 +1632,194 @@ func TestKexecCmdlineSlashFormPasses(t *testing.T) {
 	if rc := run([]string{"status"}, h.cfg); rc != 0 {
 		t.Fatalf("expected sysctl/kernel/kexec_load_disabled=1 to pass status:\n%s", h.stdout.String())
 	}
+}
+
+func TestAArch64Support(t *testing.T) {
+	newAArch64Harness := func(t *testing.T, arch string) *testHarness {
+		t.Helper()
+		h := newTestHarness(t)
+		h.cfg.Arch = arch
+		_ = os.Remove(h.cfg.SignedLoader)
+		_ = os.Remove(filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"))
+		h.cfg.SignedLoader = filepath.Join(h.root, "usr", "systemd-bootaa64.efi.signed")
+		writeFile(t, h.cfg.SignedLoader, []byte("SIGNED-BY-OMARCHY-CA aa64 loader\n"), 0o644)
+		writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootaa64.efi"), []byte("SIGNED-BY-OMARCHY-CA aa64 loader\n"), 0o644)
+		return h
+	}
+
+	t.Run("default_signed_loader_paths", func(t *testing.T) {
+		for _, tc := range []struct {
+			arch string
+			want string
+		}{
+			{"x86_64", "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed"},
+			{"amd64", "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed"},
+			{"aarch64", "/usr/lib/systemd/boot/efi/systemd-bootaa64.efi.signed"},
+			{"arm64", "/usr/lib/systemd/boot/efi/systemd-bootaa64.efi.signed"},
+		} {
+			if got := defaultSignedLoader(tc.arch); got != tc.want {
+				t.Fatalf("defaultSignedLoader(%q) = %q, want %q", tc.arch, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("preflight_passes_for_aarch64_and_arm64", func(t *testing.T) {
+		for _, arch := range []string{"aarch64", "arm64"} {
+			h := newAArch64Harness(t, arch)
+			if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+				t.Fatalf("--check failed for %s: %s", arch, h.stderr.String())
+			}
+		}
+	})
+
+	buildIORT := func(nodeTypes ...byte) []byte {
+		var body bytes.Buffer
+		for _, nt := range nodeTypes {
+			node := make([]byte, iortNodeHdrSize)
+			node[0] = nt
+			binary.LittleEndian.PutUint16(node[1:3], uint16(len(node)))
+			body.Write(node)
+		}
+		hdr := make([]byte, iortHeaderSize)
+		copy(hdr[0:4], "IORT")
+		binary.LittleEndian.PutUint32(hdr[4:8], uint32(iortHeaderSize+body.Len()))
+		binary.LittleEndian.PutUint32(hdr[36:40], uint32(len(nodeTypes)))
+		binary.LittleEndian.PutUint32(hdr[40:44], iortHeaderSize)
+		return append(hdr, body.Bytes()...)
+	}
+
+	t.Run("preflight_accepts_acpi_iort_with_smmu_node", func(t *testing.T) {
+		for _, smmuType := range []byte{iortNodeSMMUV12, iortNodeSMMUV3} {
+			h := newAArch64Harness(t, "aarch64")
+			_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups"))
+			// ITS Group (0), PCI Root Complex (2), and SMMU (3 or 4).
+			writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), buildIORT(0, 2, smmuType), 0o644)
+			if rc := run([]string{"--check"}, h.cfg); rc != 0 {
+				t.Fatalf("--check failed with ACPI IORT SMMU type %d: %s", smmuType, h.stderr.String())
+			}
+		}
+	})
+
+	t.Run("preflight_rejects_acpi_iort_without_smmu_or_malformed", func(t *testing.T) {
+		truncated := buildIORT(iortNodeSMMUV3)
+		truncated = truncated[:len(truncated)-4]
+
+		badNodeLen := buildIORT(iortNodeSMMUV3)
+		binary.LittleEndian.PutUint16(badNodeLen[iortHeaderSize+1:iortHeaderSize+3], 0)
+
+		badSig := buildIORT(iortNodeSMMUV3)
+		copy(badSig[0:4], "NOPE")
+
+		badOff := buildIORT(iortNodeSMMUV3)
+		binary.LittleEndian.PutUint32(badOff[40:44], 12)
+
+		for _, tc := range []struct {
+			name string
+			raw  []byte
+		}{
+			{"its_and_root_complex_only", buildIORT(0, 2)},
+			{"empty_nodes", buildIORT()},
+			{"short_placeholder", []byte("IORT")},
+			{"truncated", truncated},
+			{"zero_node_len", badNodeLen},
+			{"bad_signature", badSig},
+			{"node_offset_inside_header", badOff},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newAArch64Harness(t, "aarch64")
+				_ = os.RemoveAll(filepath.Join(h.cfg.SysDir, "kernel", "iommu_groups"))
+				writeFile(t, filepath.Join(h.cfg.SysDir, "firmware", "acpi", "tables", "IORT"), tc.raw, 0o644)
+				if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+					t.Fatalf("expected --check failure for IORT case %s", tc.name)
+				}
+				if !strings.Contains(h.stderr.String(), "IOMMU") {
+					t.Fatalf("expected IOMMU error for IORT case %s, got %q", tc.name, h.stderr.String())
+				}
+			})
+		}
+	})
+
+	t.Run("status_all_14_pass_on_aarch64", func(t *testing.T) {
+		h := newAArch64Harness(t, "aarch64")
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc != 0 {
+			t.Fatalf("expected status 0 on aarch64, got %d:\n%s", rc, h.stdout.String())
+		}
+		out := h.stdout.String()
+		if !strings.Contains(out, "systemd-bootaa64.efi") {
+			t.Fatalf("status output missing systemd-bootaa64.efi:\n%s", out)
+		}
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != 14 {
+			t.Fatalf("expected 14 status lines, got %d:\n%s", len(lines), out)
+		}
+		for _, line := range lines {
+			if !strings.HasPrefix(line, "PASS  ") {
+				t.Fatalf("unexpected non-PASS line on aarch64: %q", line)
+			}
+		}
+	})
+
+	t.Run("status_fails_if_aa64_loader_missing_even_with_x64_loader", func(t *testing.T) {
+		h := newAArch64Harness(t, "aarch64")
+		writeFile(t, filepath.Join(h.cfg.StoreDir, "state"), []byte("phase=active\nsecure_boot=enabled\n"), 0o644)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SecureBoot", 1)
+		writeEFIVarByte(t, h.cfg.EFIVarsDir, "SetupMode", 0)
+		writeFile(t, filepath.Join(h.cfg.EFIVarsDir, "db-"+efiSecDBGUID), buildX509ESLVar(h.ca.der), 0o644)
+		_ = os.Remove(filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootaa64.efi"))
+		writeFile(t, filepath.Join(h.cfg.ESPDir, "EFI", "systemd", "systemd-bootx64.efi"), []byte("SIGNED-BY-OMARCHY-CA aa64 loader\n"), 0o644)
+		if rc := run([]string{"status"}, h.cfg); rc == 0 {
+			t.Fatalf("expected status FAIL when systemd-bootaa64.efi is missing:\n%s", h.stdout.String())
+		}
+		if !strings.Contains(h.stdout.String(), "FAIL  ESP loader") {
+			t.Fatalf("expected FAIL ESP loader in:\n%s", h.stdout.String())
+		}
+	})
+
+	t.Run("sbctl_untracks_aa64_loaders", func(t *testing.T) {
+		h := newAArch64Harness(t, "aarch64")
+		unsignedLoader := strings.TrimSuffix(h.cfg.SignedLoader, ".signed")
+		espLoaderMixed := filepath.Join(h.cfg.ESPDir, "efi", "systemd", "SYSTEMD-BOOTAA64.EFI")
+		espFallback := filepath.Join(h.cfg.ESPDir, "EFI", "BOOT", "BOOTAA64.EFI")
+		unrelated := filepath.Join(h.cfg.ESPDir, "EFI", "other", "unrelated.efi")
+		writeFile(t, espFallback, []byte("systemd-boot aa64 binary"), 0o644)
+
+		raw, _ := json.Marshal(map[string]sbctlFileEntry{
+			unsignedLoader: {File: unsignedLoader, OutputFile: h.cfg.SignedLoader},
+			espLoaderMixed: {File: espLoaderMixed, OutputFile: espLoaderMixed},
+			espFallback:    {File: espFallback, OutputFile: espFallback},
+			unrelated:      {File: unrelated, OutputFile: unrelated},
+		})
+		writeFile(t, h.cfg.SBCTLFilesJSON, raw, 0o644)
+
+		if rc := run([]string{"enable", "--yes"}, h.cfg); rc != 0 {
+			t.Fatalf("enable failed on aarch64: %s", h.stderr.String())
+		}
+		for _, want := range []string{unsignedLoader, espLoaderMixed, espFallback} {
+			if !slices.Contains(h.cmdLog, "sbctl remove-file "+want) {
+				t.Fatalf("expected remove-file %s in log %v", want, h.cmdLog)
+			}
+		}
+		if slices.Contains(h.cmdLog, "sbctl remove-file "+unrelated) {
+			t.Fatalf("must not remove unrelated sbctl entry")
+		}
+	})
+
+	t.Run("unsupported_arch_fails_closed_in_status_and_sbctl", func(t *testing.T) {
+		h := newTestHarness(t)
+		h.cfg.Arch = "riscv64"
+		writeFile(t, h.cfg.SBCTLFilesJSON, []byte(`{"/boot/EFI/BOOT/BOOTRISCV64.EFI":{}}`), 0o644)
+		if _, err := sbctlTrackedOmarchyPaths(h.cfg); err == nil {
+			t.Fatalf("expected error from sbctlTrackedOmarchyPaths on unsupported arch")
+		}
+		if rc := run([]string{"status"}, h.cfg); rc == 0 {
+			t.Fatalf("expected status failure on unsupported arch")
+		}
+		if !strings.Contains(h.stdout.String(), "unsupported architecture") {
+			t.Fatalf("expected unsupported architecture detail in status output:\n%s", h.stdout.String())
+		}
+	})
 }

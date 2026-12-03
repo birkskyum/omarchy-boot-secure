@@ -255,6 +255,9 @@ func validType1Conf(esp, confPath, ns, liveID string) bool {
 		case "efi", "uki", "uki-url":
 			// systemd-boot rejects entries mixing linux with efi/uki/uki-url (LOADER_BAD).
 			return false
+		case "devicetree", "devicetree-overlay":
+			// Under Secure Boot, aarch64 DTBs are bundled in the signed kernel image, not loaded from external ESP files.
+			return false
 		case "initrd":
 			initrds = append(initrds, val)
 		case "options":
@@ -520,16 +523,20 @@ func cmdStatus(c *Config) error {
 
 	// 11. ESP loader
 	esp := c.espDir()
-	espLoader := filepath.Join(esp, "EFI", "systemd", "systemd-bootx64.efi")
-	if _, err := os.Stat(espLoader); errors.Is(err, os.ErrPermission) {
-		check(false, "ESP loader", espLoader+" (permission denied; run with sudo)")
+	if suffix, ok := efiArchSuffix(c.Arch); !ok {
+		check(false, "ESP loader", fmt.Sprintf("unsupported architecture %q", c.Arch))
 	} else {
-		loaderOK := false
-		if caErr == nil && filesEqual(c.SignedLoader, espLoader) {
-			extra, ok, sigErr := checkEFISignature(c, espLoader)
-			loaderOK = sigErr == nil && !extra && ok
+		espLoader := filepath.Join(esp, "EFI", "systemd", "systemd-boot"+suffix+".efi")
+		if _, err := os.Stat(espLoader); errors.Is(err, os.ErrPermission) {
+			check(false, "ESP loader", espLoader+" (permission denied; run with sudo)")
+		} else {
+			loaderOK := false
+			if caErr == nil && filesEqual(c.SignedLoader, espLoader) {
+				extra, ok, sigErr := checkEFISignature(c, espLoader)
+				loaderOK = sigErr == nil && !extra && ok
+			}
+			check(loaderOK, "ESP loader", espLoader)
 		}
-		check(loaderOK, "ESP loader", espLoader)
 	}
 
 	// 12. ESP kernel + Type 1 entry & initramfs
