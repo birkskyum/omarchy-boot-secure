@@ -381,8 +381,12 @@ func checkPreflight(c *Config) ([]byte, error) {
 		problems = append(problems, fmt.Sprintf("No stored boot image found in %s/current; run omarchy-boot-rebuild first.", c.StoreDir))
 	} else if caErr == nil && hasSBVerify {
 		extra, ok, sigErr := checkEFISignature(c, vmlinuz)
+		isAArch64Fallback := (c.Arch == "aarch64" || c.Arch == "arm64") && filepath.Base(vmlinuz) == "vmlinuz"
 		switch {
 		case sigErr != nil:
+			if isAArch64Fallback {
+				missingPkgs = append(missingPkgs, "linux-omarchy-efi-signed")
+			}
 			problems = append(problems, fmt.Sprintf("Could not inspect stored kernel image signature (%s): %v.", vmlinuz, sigErr))
 		case extra:
 			pkgHint := "linux-omarchy"
@@ -391,7 +395,7 @@ func checkPreflight(c *Config) ([]byte, error) {
 			}
 			problems = append(problems, fmt.Sprintf("Stored kernel image has an extra signature (likely re-signed by sbctl): %s. Untrack it from sbctl, reinstall %s, and run omarchy-boot-rebuild.", vmlinuz, pkgHint))
 		case !ok:
-			if (c.Arch == "aarch64" || c.Arch == "arm64") && filepath.Base(vmlinuz) == "vmlinuz" {
+			if isAArch64Fallback {
 				missingPkgs = append(missingPkgs, "linux-omarchy-efi-signed")
 			}
 			problems = append(problems, fmt.Sprintf("Stored kernel image is not signed by the Omarchy Secure Boot Root CA (%s).", vmlinuz))

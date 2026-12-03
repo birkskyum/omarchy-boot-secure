@@ -1865,7 +1865,8 @@ func TestAArch64Support(t *testing.T) {
 			t.Fatalf("expected vmlinuz.efi.signed paths in tracked list, got %v", tracked)
 		}
 
-		// Without vmlinuz.efi.signed, preflight fails closed and suggests linux-omarchy-efi-signed.
+		// Without vmlinuz.efi.signed, preflight fails closed and suggests linux-omarchy-efi-signed
+		// both when sbverify reports zero signatures and when sbverify fails to parse raw vmlinuz.
 		_ = os.Remove(storeSigned)
 		h.stderr.Reset()
 		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
@@ -1873,6 +1874,21 @@ func TestAArch64Support(t *testing.T) {
 		}
 		if !strings.Contains(h.stderr.String(), "linux-omarchy-efi-signed") {
 			t.Fatalf("expected linux-omarchy-efi-signed hint in preflight error, got:\n%s", h.stderr.String())
+		}
+
+		origRunCmd := h.cfg.RunCmd
+		h.cfg.RunCmd = func(name string, args ...string) ([]byte, []byte, error) {
+			if name == "sbverify" && len(args) == 2 && args[0] == "--list" && filepath.Base(args[1]) == "vmlinuz" {
+				return nil, []byte("Can't load image: not a PE file"), errors.New("exit status 1")
+			}
+			return origRunCmd(name, args...)
+		}
+		h.stderr.Reset()
+		if rc := run([]string{"--check"}, h.cfg); rc == 0 {
+			t.Fatalf("expected --check failure when sbverify cannot parse raw aarch64 vmlinuz")
+		}
+		if !strings.Contains(h.stderr.String(), "linux-omarchy-efi-signed") {
+			t.Fatalf("expected linux-omarchy-efi-signed hint when sbverify fails to parse raw vmlinuz, got:\n%s", h.stderr.String())
 		}
 	})
 
