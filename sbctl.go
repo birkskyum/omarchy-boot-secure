@@ -306,8 +306,12 @@ func sbctlTrackedOmarchyPaths(c *Config) ([]string, error) {
 	storeClean := filepath.Clean(c.StoreDir)
 	modClean := filepath.Clean(c.ModulesDir)
 	signedLoader := filepath.Clean(c.SignedLoader)
-	espLoaderLower := strings.ToLower(filepath.Join(espClean, "EFI", "systemd", "systemd-bootx64.efi"))
-	fallbackLoader := filepath.Join(espClean, "EFI", "BOOT", "BOOTX64.EFI")
+	suffix, ok := efiArchSuffix(c.Arch)
+	if !ok {
+		return nil, fmt.Errorf("unsupported architecture %q", c.Arch)
+	}
+	espLoaderLower := strings.ToLower(filepath.Join(espClean, "EFI", "systemd", "systemd-boot"+suffix+".efi"))
+	fallbackLoader := filepath.Join(espClean, "EFI", "BOOT", "BOOT"+strings.ToUpper(suffix)+".EFI")
 	fallbackLoaderLower := strings.ToLower(fallbackLoader)
 	fallbackChecked := false
 	fallbackOurs := false

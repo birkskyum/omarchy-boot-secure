@@ -1,7 +1,7 @@
 # Working on omarchy-boot-secure
 
 `omarchy-boot-secure` manages opt-in UEFI Secure Boot setup, teardown, and
-verification for Omarchy on x86_64. Read README.md first.
+verification for Omarchy on x86_64 and aarch64. Read README.md first.
 
 ## Principles
 

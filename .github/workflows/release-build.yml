@@ -59,16 +59,23 @@ jobs:
         with:
           subject-path: dist/omarchy-boot-secure_${{ steps.names.outputs.version }}_linux_amd64.tar.gz
           sbom-path: dist/omarchy-boot-secure_${{ steps.names.outputs.version }}_linux_amd64.tar.gz.sbom.json
+      - name: Attest the aarch64 SBOM
+        id: sbom-arm64
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: dist/omarchy-boot-secure_${{ steps.names.outputs.version }}_linux_arm64.tar.gz
+          sbom-path: dist/omarchy-boot-secure_${{ steps.names.outputs.version }}_linux_arm64.tar.gz.sbom.json
       - name: Attach the attestations and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.names.outputs.version }}
           PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
           SBOM_AMD64: ${{ steps.sbom-amd64.outputs.bundle-path }}
+          SBOM_ARM64: ${{ steps.sbom-arm64.outputs.bundle-path }}
         run: |
           set -euo pipefail
           bundles="dist/omarchy-boot-secure_${VERSION}.intoto.jsonl"
-          for b in "$PROVENANCE" "$SBOM_AMD64"; do
+          for b in "$PROVENANCE" "$SBOM_AMD64" "$SBOM_ARM64"; do
             jq -c . "$b"
           done > "$bundles"
           gh release upload "$GITHUB_REF_NAME" "$bundles" --repo "$GITHUB_REPOSITORY"

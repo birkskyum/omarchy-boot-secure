@@ -1,5 +1,5 @@
 // Command omarchy-boot-secure manages opt-in UEFI Secure Boot setup, teardown,
-// and posture verification for Omarchy on x86_64.
+// and posture verification for Omarchy on x86_64 and aarch64.
 package main
 
 import (
@@ -77,10 +77,33 @@ func (c *Config) espDir() string {
 }
 
 func defaultArch() string {
-	if runtime.GOARCH == "amd64" {
+	switch runtime.GOARCH {
+	case "amd64":
 		return "x86_64"
+	case "arm64":
+		return "aarch64"
+	default:
+		return runtime.GOARCH
 	}
-	return runtime.GOARCH
+}
+
+func efiArchSuffix(arch string) (string, bool) {
+	switch arch {
+	case "x86_64", "amd64":
+		return "x64", true
+	case "aarch64", "arm64":
+		return "aa64", true
+	default:
+		return "", false
+	}
+}
+
+func defaultSignedLoader(arch string) string {
+	suffix, ok := efiArchSuffix(arch)
+	if !ok {
+		suffix = "x64"
+	}
+	return "/usr/lib/systemd/boot/efi/systemd-boot" + suffix + ".efi.signed"
 }
 
 func readSystemFile(path string) ([]byte, error) {
@@ -106,6 +129,7 @@ func defaultConfig() *Config {
 	if omarchyPath == "" {
 		omarchyPath = "/usr/share/omarchy"
 	}
+	arch := defaultArch()
 	return &Config{
 		StoreDir:         "/var/lib/omarchy/boot",
 		ESPDir:           os.Getenv("OMARCHY_BOOT_ESP"),
@@ -118,11 +142,11 @@ func defaultConfig() *Config {
 		ProcKexec:        "/proc/sys/kernel/kexec_load_disabled",
 		ProcTainted:      "/proc/sys/kernel/tainted",
 		ProcBootID:       "/proc/sys/kernel/random/boot_id",
-		Arch:             defaultArch(),
+		Arch:             arch,
 		CADER:            filepath.Join(omarchyPath, "default", "boot", "omarchy-secure-boot-ca.der"),
 		CAPEM:            filepath.Join(omarchyPath, "default", "boot", "omarchy-secure-boot-ca.pem"),
 		ExpectedCASHA256: os.Getenv("OMARCHY_BOOT_CA_SHA256"),
-		SignedLoader:     "/usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed",
+		SignedLoader:     defaultSignedLoader(arch),
 		SBCTLConf:        "/etc/sbctl/sbctl.conf",
 		SBCTLLegacyDir:   "/usr/share/secureboot",
 		InitcpioPostDir:  "/etc/initcpio/post",

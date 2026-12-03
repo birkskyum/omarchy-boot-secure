@@ -89,7 +89,7 @@ func hasIOMMUHW(c *Config) bool {
 			}
 		}
 	}
-	for _, table := range []string{"DMAR", "IVRS"} {
+	for _, table := range []string{"DMAR", "IVRS", "IORT"} {
 		if _, err := os.Stat(filepath.Join(c.SysDir, "firmware", "acpi", "tables", table)); err == nil {
 			return true
 		}
@@ -227,8 +227,8 @@ func hasWindowsBootManager(c *Config) bool {
 func checkPreflight(c *Config) ([]byte, error) {
 	var problems []string
 
-	if c.Arch != "x86_64" && c.Arch != "amd64" {
-		problems = append(problems, fmt.Sprintf("Secure Boot setup is supported on x86_64 only (found %s).", c.Arch))
+	if _, ok := efiArchSuffix(c.Arch); !ok {
+		problems = append(problems, fmt.Sprintf("Secure Boot setup is supported on x86_64 and aarch64 only (found %s).", c.Arch))
 	}
 
 	if info, err := os.Stat(filepath.Join(c.SysDir, "firmware", "efi")); err != nil || !info.IsDir() {
@@ -267,7 +267,7 @@ func checkPreflight(c *Config) ([]byte, error) {
 	}
 
 	if !hasIOMMUHW(c) {
-		problems = append(problems, "Hardware IOMMU (Intel VT-d or AMD-Vi) is not enabled in firmware.")
+		problems = append(problems, "Hardware IOMMU (Intel VT-d, AMD-Vi, or ARM SMMU) is not enabled in firmware.")
 	}
 
 	hasSBVerify := true
