@@ -19,6 +19,7 @@ Install the `omarchy-boot-secure` package in Omarchy instead:
 
 ## Firmware differences
 
+- Firmware without `dbDefault` and `KEKDefault`: `enable` keeps the maker's own `db` and `KEK` certificates and prints their names (not on ASUS and Gigabyte)
 - Firmware that write-protects `PK` while Secure Boot is off (Samsung Galaxy Book4 Edge 16): `enable` enrolls `db` and `KEK`, then asks you to turn Secure Boot on in the firmware settings, which puts the maker's `PK` back
 
 ## Build and test
