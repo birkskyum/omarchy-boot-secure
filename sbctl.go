@@ -119,6 +119,19 @@ func hasDefaultEFIVars(c *Config) (bool, error) {
 	return false, nil
 }
 
+// pkWriteProtected reports whether sbctl stopped at a PK the firmware refuses
+// to have written. Samsung's Galaxy Book4 Edge 16 drops its PK while Secure Boot
+// is off, answers EFI_WRITE_PROTECTED (EROFS) to a new one, and puts its own back
+// when Secure Boot is turned on, keeping the db and KEK it finds. sbctl writes
+// db, KEK and PK in that order, so both are in by then.
+func pkWriteProtected(c *Config, sbctlErr string) bool {
+	if !strings.Contains(sbctlErr, "PK-"+efiGlobalGUID+": "+syscall.EROFS.Error()) {
+		return false
+	}
+	present, err := pkPresent(c)
+	return err == nil && !present
+}
+
 func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 	enrolled, err := caInDB(c, caDER)
 	if err != nil {
@@ -165,6 +178,7 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 		return fmt.Errorf("stage Omarchy CA for sbctl: %w", err)
 	}
 
+	firmwareKeepsPK := false
 	switch mode {
 	case keyWriteSetup, keyWriteAudit:
 		// sbctl always enrolls its local PK, KEK, and db certificate alongside
@@ -194,7 +208,10 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 				}
 			}()
 			if _, errOut, err := c.RunCmd("sbctl", args...); err != nil {
-				return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", formatCmdErr(errOut, err))
+				msg := formatCmdErr(errOut, err)
+				if firmwareKeepsPK = pkWriteProtected(c, msg); !firmwareKeepsPK {
+					return fmt.Errorf("sbctl enroll-keys failed (%s). If an EFI variable is immutable, clear Secure Boot keys in UEFI firmware settings and retry", msg)
+				}
 			}
 			break
 		}
@@ -235,6 +252,14 @@ func enrollCA(c *Config, caDER []byte, mode keyWriteMode) (retErr error) {
 			return nil
 		}
 		return fmt.Errorf("read back UEFI SetupMode after enrollment: %w", err)
+	}
+	if firmwareKeepsPK {
+		// Nothing enforces until Secure Boot is turned on by hand, so disable
+		// stays available.
+		_ = os.Remove(filepath.Join(c.StoreDir, ".secure-boot-pending-reboot"))
+		c.outln("Keys are enrolled. This firmware keeps its own platform key and leaves Secure Boot off until you turn it on.")
+		c.outln("Restart into the UEFI firmware settings and set Secure Boot to on. If Omarchy does not start with it on, turn it off again.")
+		return nil
 	}
 	if postSetupMode != 0 {
 		if !pkEnrolled(c) {
